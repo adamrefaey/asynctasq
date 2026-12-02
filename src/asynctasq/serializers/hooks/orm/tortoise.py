@@ -62,6 +62,13 @@ class TortoiseOrmHook(BaseOrmHook):
         """Extract primary key from Tortoise model."""
         return obj.pk
 
+    def is_model_class(self, model_class: type) -> bool:
+        return (
+            TORTOISE_AVAILABLE
+            and TortoiseModel is not None
+            and issubclass(model_class, TortoiseModel)
+        )
+
     async def _fetch_model(self, model_class: type, pk: Any) -> Any:
         """Fetch Tortoise model from database or return lazy proxy.
 

@@ -126,7 +126,7 @@ class TestSQSDriverInitialization:
         driver.client = AsyncMock()
         driver.session = MagicMock()
         driver._queue_urls = {"test_queue": "http://queue_url"}
-        driver._receipt_handles = {b"receipt": "handle"}
+        driver._receipt_handles.add("default", b"receipt", "handle")
 
         # Act
         await driver.disconnect()
@@ -136,7 +136,7 @@ class TestSQSDriverInitialization:
         assert driver.client is None
         assert driver.session is None
         assert driver._queue_urls == {}
-        assert driver._receipt_handles == {}
+        assert not driver._receipt_handles
 
     @mark.asyncio
     async def test_disconnect_handles_none_exit_stack(self) -> None:
@@ -268,7 +268,7 @@ class TestSQSDriverDequeue:
 
         # Assert
         assert result == b"task_data"
-        assert driver._receipt_handles[b"task_data"] == "receipt_handle_123"
+        assert driver._receipt_handles.get("test_queue", result) == "receipt_handle_123"
         mock_client.change_message_visibility.assert_called_once()
 
     @mark.asyncio
@@ -393,7 +393,7 @@ class TestSQSDriverAckNack:
         mock_client = AsyncMock()
         driver.client = mock_client
         driver._queue_urls = {"test_queue": "http://queue_url"}
-        driver._receipt_handles = {b"receipt_handle": "sqs_receipt_handle"}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", "sqs_receipt_handle")
 
         # Act
         await driver.ack("test_queue", b"receipt_handle")
@@ -402,7 +402,7 @@ class TestSQSDriverAckNack:
         mock_client.delete_message.assert_called_once_with(
             QueueUrl="http://queue_url", ReceiptHandle="sqs_receipt_handle"
         )
-        assert b"receipt_handle" not in driver._receipt_handles
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
     async def test_ack_handles_missing_receipt(self) -> None:
@@ -412,7 +412,7 @@ class TestSQSDriverAckNack:
         mock_client = AsyncMock()
         driver.client = mock_client
         driver._queue_urls = {"test_queue": "http://queue_url"}
-        driver._receipt_handles = {}
+        driver._receipt_handles.clear()
 
         # Act - Should not raise
         await driver.ack("test_queue", b"unknown_receipt")
@@ -428,7 +428,7 @@ class TestSQSDriverAckNack:
         mock_client = AsyncMock()
         driver.client = mock_client
         driver._queue_urls = {"test_queue": "http://queue_url"}
-        driver._receipt_handles = {b"receipt_handle": "sqs_receipt_handle"}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", "sqs_receipt_handle")
 
         # Act
         await driver.nack("test_queue", b"receipt_handle")
@@ -439,7 +439,7 @@ class TestSQSDriverAckNack:
             ReceiptHandle="sqs_receipt_handle",
             VisibilityTimeout=0,
         )
-        assert b"receipt_handle" not in driver._receipt_handles
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
     async def test_nack_handles_missing_receipt(self) -> None:
@@ -449,7 +449,7 @@ class TestSQSDriverAckNack:
         mock_client = AsyncMock()
         driver.client = mock_client
         driver._queue_urls = {"test_queue": "http://queue_url"}
-        driver._receipt_handles = {}
+        driver._receipt_handles.clear()
 
         # Act - Should not raise
         await driver.nack("test_queue", b"unknown_receipt")
@@ -470,7 +470,7 @@ class TestSQSDriverMarkFailed:
         mock_client = AsyncMock()
         driver.client = mock_client
         driver._queue_urls = {"test_queue": "http://queue_url"}
-        driver._receipt_handles = {b"receipt_handle": "sqs_receipt_handle"}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", "sqs_receipt_handle")
 
         # Act
         await driver.mark_failed("test_queue", b"receipt_handle")
@@ -479,7 +479,7 @@ class TestSQSDriverMarkFailed:
         mock_client.delete_message.assert_called_once_with(
             QueueUrl="http://queue_url", ReceiptHandle="sqs_receipt_handle"
         )
-        assert b"receipt_handle" not in driver._receipt_handles
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
 
 @mark.unit

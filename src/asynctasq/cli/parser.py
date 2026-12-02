@@ -247,6 +247,13 @@ def create_parser() -> argparse.ArgumentParser:
     )
     add_driver_args(worker_parser)
     worker_parser.add_argument(
+        "--task-module",
+        action="append",
+        dest="task_modules",
+        metavar="MODULE",
+        help="Import an application task module before starting (repeat for multiple modules)",
+    )
+    worker_parser.add_argument(
         "--queues",
         type=str,
         help=f"Comma-separated list of queue names to process (default: '{DEFAULT_QUEUE}')",

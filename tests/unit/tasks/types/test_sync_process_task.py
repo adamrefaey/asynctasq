@@ -2,12 +2,17 @@
 
 import asyncio
 import os
+from pathlib import Path
+from sys import modules
 
+from pydantic import SecretStr
 import pytest
 from pytest import main
 
+from asynctasq.config import DEFAULT_MAX_TASK_PAYLOAD_BYTES, Config
 from asynctasq.tasks import SyncProcessTask
 from asynctasq.tasks.infrastructure.process_pool_manager import ProcessPoolManager
+from asynctasq.tasks.services.serializer import TaskSerializer
 from asynctasq.utils.loop import run
 
 from .shared_tasks import SharedSyncFactorialTask
@@ -57,6 +62,40 @@ class NotImplementedTask(SyncProcessTask):
     """Test task that doesn't implement handle()."""
 
     pass  # Intentionally not implementing handle()
+
+
+class ConfiguredPayloadTask(SyncProcessTask):
+    payload: bytes
+    module_name: str
+
+    def execute(self) -> tuple[int, bool]:
+        return len(self.payload), self.module_name in modules
+
+
+@pytest.mark.asyncio
+async def test_process_task_uses_configured_application_modules_and_accepts_large_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manager: ProcessPoolManager
+) -> None:
+    module_name = "asynctasq_process_test_application"
+    (tmp_path / f"{module_name}.py").write_text("loaded = True\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    payload_size = DEFAULT_MAX_TASK_PAYLOAD_BYTES + 1
+    codec = TaskSerializer(
+        config=Config(
+            task_modules=(module_name,),
+            task_signing_key=SecretStr("ab" * 32),
+            max_task_payload_bytes=payload_size + 1024,
+        )
+    )
+    task = ConfiguredPayloadTask(payload=b"x" * payload_size, module_name=module_name)
+    task._task_id = "process-payload"
+    message = codec.serialize(task, queue_name="compute")
+    restored = await codec.deserialize(message, queue_name="compute")
+
+    try:
+        assert await restored.run() == (payload_size, True)
+    finally:
+        await manager.shutdown(wait=True)
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,10 @@ if TYPE_CHECKING:
     from .hooks import HookRegistry, SerializationPipeline, TypeHook
 
 
+class InvalidTaskPayload(ValueError):
+    """A task message failed authentication or wire validation."""
+
+
 class BaseSerializer(ABC):
     """Abstract base class for serializers with hook support.
 

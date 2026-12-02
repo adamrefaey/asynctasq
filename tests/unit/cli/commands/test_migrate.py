@@ -224,7 +224,6 @@ class TestPostgresMigrator:
         migrator = PostgresMigrator(config)
 
         # Assert
-        assert migrator.dsn == "postgresql://user:pass@localhost/db"
         assert migrator.queue_table == "tasks"
         assert migrator.dead_letter_table == "dead_letters"
 
@@ -406,7 +405,6 @@ class TestMySQLMigrator:
         migrator = MySQLMigrator(config)
 
         # Assert
-        assert migrator.dsn == "mysql://user:pass@localhost/db"
         assert migrator.queue_table == "tasks"
         assert migrator.dead_letter_table == "dead_letters"
 

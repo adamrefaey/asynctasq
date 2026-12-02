@@ -463,12 +463,9 @@ Per-task configuration always takes precedence over global defaults. The followi
 
 #### Visibility Timeout Warning
 
-**⚠️ CRITICAL:** The `visibility_timeout` (default: 3600 seconds / 1 hour) must be configured per-task and set **longer than your task's execution time** to prevent duplicate processing on worker crashes. Configure via TaskConfig: `visibility_timeout=7200` for a 2-hour timeout.
+PostgreSQL, MySQL, and SQS use `visibility_timeout` to hold a claimed task for one hour by default. Set it longer than the expected execution time with a buffer. Once the lease expires, another worker can receive the task while the first is still running. Set `visibility_timeout=7200` in the task configuration for a two-hour lease.
 
-**Why This Matters:**
-- If a worker crashes while processing a task, the `visibility_timeout` determines how long the task remains "locked" before becoming available again
-- If the timeout is shorter than your task's execution time, the task may be picked up by another worker while still running, causing duplicate processing
-- **Best practice:** Set `visibility_timeout` to at least 2× your task's expected execution time, plus a buffer
+RabbitMQ and Redis use the [recovery behavior described in Running Workers](running-workers.md#error-handling--reliability).
 
 See [Task Definitions - Task Configuration](task-definitions.md#task-configuration) for complete TaskConfig documentation including all configuration options and examples.
 

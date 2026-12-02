@@ -34,6 +34,7 @@ async def run_worker(args: argparse.Namespace, config) -> None:
         queue_driver=driver,
         queues=queues,
         concurrency=concurrency,
+        config=config,
     )
 
     try:

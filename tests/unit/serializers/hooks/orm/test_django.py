@@ -489,49 +489,14 @@ class TestDjangoImportModelClass:
     def hook(self) -> DjangoOrmHook:
         return DjangoOrmHook()
 
-    def test_import_model_class_regular_module(self, hook: DjangoOrmHook) -> None:
-        """Test _import_model_class imports from regular module."""
-        # Use a real class to test
-        model_class = hook._import_model_class("unittest.mock.MagicMock")
-        assert model_class is not None
-        assert model_class.__name__ == "MagicMock"
+    def test_django_rejects_non_model_class(self, hook: DjangoOrmHook) -> None:
+        with raises(ValueError, match="Model class does not match the ORM reference"):
+            hook._import_model_class("unittest.mock.MagicMock")
 
-    def test_import_model_class_invalid_module(self, hook: DjangoOrmHook) -> None:
-        """Test _import_model_class raises ImportError for invalid module."""
-        with raises(ImportError):
+    def test_django_rejects_unloaded_module(self, hook: DjangoOrmHook) -> None:
+        with raises(ValueError, match="ORM model is unavailable"):
             hook._import_model_class("nonexistent.module.Model")
 
-    def test_import_model_class_main_module(self, hook: DjangoOrmHook) -> None:
-        """Test _import_model_class handles __main__ module with file."""
-        from pathlib import Path
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("class Article:\n    pass\n")
-            temp_file = f.name
-
-        try:
-            model_class = hook._import_model_class("__main__.Article", temp_file)
-            assert model_class is not None
-            assert model_class.__name__ == "Article"
-        finally:
-            Path(temp_file).unlink()
-
-    def test_import_model_class_with_class_file(self, hook: DjangoOrmHook) -> None:
-        """Test _import_model_class uses class_file parameter."""
-        from pathlib import Path
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("class CustomModel:\n    def __init__(self):\n        self.name = 'test'\n")
-            temp_file = f.name
-
-        try:
-            model_class = hook._import_model_class("__main__.CustomModel", temp_file)
-            assert model_class is not None
-            assert model_class.__name__ == "CustomModel"
-            # Test instantiation
-            instance = model_class()
-            assert instance.name == "test"
-        finally:
-            Path(temp_file).unlink()
+    def test_django_ignores_legacy_model_file(self, hook: DjangoOrmHook, tmp_path) -> None:
+        with raises(ValueError, match="ORM model is unavailable"):
+            hook._import_model_class("__main__.UnloadedModel", str(tmp_path / "unused.py"))

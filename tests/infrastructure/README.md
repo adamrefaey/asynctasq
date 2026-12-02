@@ -8,7 +8,7 @@ Docker-based test infrastructure for asynctasq integration tests.
 - **MySQL** (port 3306) - Database driver and ORM integration tests
 - **Redis** (port 6379) - Redis driver integration tests
 - **RabbitMQ** (port 5672, management 15672) - RabbitMQ driver integration tests
-- **LocalStack** (port 4566) - AWS SQS driver integration tests
+- **Moto** (port 4566) - AWS SQS driver integration tests
 
 ## Quick Start
 
@@ -51,8 +51,6 @@ infrastructure/
 │   └── orm-tables.sql         # PostgreSQL ORM test tables
 ├── mysql-init/
 │   └── orm-tables.sql         # MySQL ORM test tables
-├── localstack-init/
-│   └── ready.d/               # LocalStack initialization scripts
 └── rabbitmq.conf              # RabbitMQ configuration
 ```
 

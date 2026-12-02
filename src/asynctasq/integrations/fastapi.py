@@ -109,7 +109,7 @@ class AsyncTasQIntegration:
             logger.info(f"Connected to queue driver: {driver.__class__.__name__}")
 
             # Create dispatcher
-            self._dispatcher = Dispatcher(driver)
+            self._dispatcher = Dispatcher(driver, config=self._config)
             self._initialized = True
             logger.info("FastAPI integration initialized successfully")
         except Exception as e:

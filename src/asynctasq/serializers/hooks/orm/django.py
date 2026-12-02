@@ -35,10 +35,6 @@ class DjangoOrmHook(BaseOrmHook):
     orm_name = "django"
     priority = 100
 
-    # Django requires run_in_executor for imports due to SynchronousOnlyOperation
-    # when user modules have sync database operations at module level
-    _requires_executor_for_import = True
-
     def can_encode(self, obj: Any) -> bool:
         """Check if object is a Django model."""
         if not DJANGO_AVAILABLE or django is None:
@@ -52,19 +48,12 @@ class DjangoOrmHook(BaseOrmHook):
         """Extract primary key from Django model."""
         return obj.pk
 
-    def _import_model_class(self, class_path: str, class_file: str | None = None) -> type:
-        """Import Django model class.
-
-        Relies on the user's script or DJANGO_SETTINGS_MODULE to configure Django.
-        The FunctionResolver will handle patching settings.configure() to prevent
-        "Settings already configured" errors when loading user modules.
-
-        Args:
-            class_path: Full class path (e.g., "__main__.Article")
-            class_file: Optional file path for __main__ module resolution
-        """
-        # Call parent implementation - FunctionResolver handles Django settings patching
-        return super()._import_model_class(class_path, class_file)
+    def is_model_class(self, model_class: type) -> bool:
+        return (
+            DJANGO_AVAILABLE
+            and django is not None
+            and issubclass(model_class, django.db.models.Model)
+        )
 
     async def _fetch_model(self, model_class: type, pk: Any) -> Any:
         """Fetch Django model from database."""

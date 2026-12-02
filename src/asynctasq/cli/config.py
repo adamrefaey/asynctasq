@@ -34,6 +34,8 @@ def build_config_overrides(args: argparse.Namespace) -> dict[str, Any]:
     # Driver
     if hasattr(args, "driver") and args.driver is not None:
         overrides["driver"] = args.driver
+    if getattr(args, "task_modules", None):
+        overrides["task_modules"] = args.task_modules
 
     # Redis
     redis_overrides = {}

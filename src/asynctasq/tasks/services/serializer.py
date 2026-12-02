@@ -1,186 +1,269 @@
-"""Task serialization and deserialization (bytes ↔ BaseTask).
-
-Performance-optimized for high-throughput task processing.
-"""
+"""Encode task messages and validate them before resolving application code."""
 
 from __future__ import annotations
 
 from datetime import datetime
+import hmac
 import inspect
-from typing import TYPE_CHECKING, Any
+from sys import maxsize
+from typing import TYPE_CHECKING, Any, cast
 
-from asynctasq.serializers.base_serializer import BaseSerializer
+from asynctasq.config import DEFAULT_MAX_TASK_PAYLOAD_BYTES
+from asynctasq.serializers.base_serializer import BaseSerializer, InvalidTaskPayload
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
-from asynctasq.tasks.services.function_resolver import FunctionResolver
+from asynctasq.tasks.core.base_task import RESERVED_NAMES, BaseTask
+from asynctasq.tasks.services.function_resolver import loaded_module_member, wire_module_name
 from asynctasq.tasks.services.task_info_converter import TaskInfoConverter
+from asynctasq.tasks.types.sync_process_task import SyncProcessTask
 from asynctasq.tasks.utils.type_guards import is_function_task_class, is_function_task_instance
 
 if TYPE_CHECKING:
+    from asynctasq.config import Config
     from asynctasq.core.models import TaskInfo
-    from asynctasq.tasks.core.base_task import BaseTask
+    from asynctasq.tasks.core.task_config import TaskConfig
+    from asynctasq.tasks.types.function_task import TaskFunctionWrapper
+
+_SIGNATURE_PREFIX = b"ASYNCTASQ\x00\x01"
+_SIGNATURE_END = len(_SIGNATURE_PREFIX) + 32
+_CONFIG_FIELDS = ("max_attempts", "retry_delay", "timeout", "visibility_timeout")
+_FUNCTION_RESERVED_NAMES = RESERVED_NAMES | {"func", "args", "kwargs", "use_process"}
 
 
 class TaskSerializer:
-    """Task serializer (BaseTask ↔ bytes).
+    """Serialize messages for the worker and monitoring service."""
 
-    Performance optimizations:
-    - Uses centralized type guards from type_guards module
-    - Minimized dict operations
-    - Reduced attribute access overhead
-    - Optimized deserialization path
-
-    Note: Does not use __slots__ to allow instance attribute patching in tests.
-    Memory overhead is negligible as TaskSerializer is typically instantiated once per worker.
-    """
-
-    def __init__(self, serializer: BaseSerializer | None = None) -> None:
+    def __init__(
+        self, serializer: BaseSerializer | None = None, *, config: Config | None = None
+    ) -> None:
         """Initialize with optional custom serializer (defaults to MsgspecSerializer)."""
         self.serializer = serializer or MsgspecSerializer()
-        self._task_info_converter = TaskInfoConverter(self.serializer)
-        self._function_resolver = FunctionResolver()
+        self._task_info_converter = TaskInfoConverter()
+        self._task_modules = config.task_modules if config is not None else None
+        self._max_payload_bytes = (
+            config.max_task_payload_bytes if config is not None else DEFAULT_MAX_TASK_PAYLOAD_BYTES
+        )
+        key = config.task_signing_key if config is not None else None
+        self._signer = (
+            hmac.new(bytes.fromhex(key.get_secret_value()), _SIGNATURE_PREFIX, "sha256")
+            if key is not None
+            else None
+        )
 
-    def serialize(self, task: BaseTask) -> bytes:
+    @classmethod
+    def _for_local_process(cls) -> TaskSerializer:
+        """Make a codec for the private process pool pipe after broker validation."""
+        codec = cls()
+        codec._max_payload_bytes = maxsize
+        return codec
+
+    def serialize(self, task: BaseTask, *, queue_name: str | None = None) -> bytes:
         """Serialize task to bytes.
 
         Returns:
             Serialized task data
         """
-        task_dict = task.__dict__
         config = task.config
-
-        # Build params dict - filter private attributes and non-serializable items
-        params: dict[str, Any] = {}
-        for key, value in task_dict.items():
-            if key[0] != "_" and not callable(value) and key != "config":
-                params[key] = value
-
-        # FunctionTask-specific handling
-        func_module: str | None = None
-        func_name: str | None = None
-        func_file: str | None = None
-        is_function_task = is_function_task_instance(task)
-
-        if is_function_task:
-            func = task.func  # type: ignore[attr-defined]
-            func_module = func.__module__
-            func_name = func.__name__
-
-            # Get func_file if available
-            code = getattr(func, "__code__", None)
-            if code is not None:
-                func_file = code.co_filename
-
-            # Remove duplicated kwargs from params
-            task_kwargs = task.kwargs  # type: ignore[attr-defined]
-            for kwarg_key in task_kwargs:
-                params.pop(kwarg_key, None)
-
-            # Add args/kwargs, remove non-serializable items
-            params["args"] = task.args  # type: ignore[attr-defined]
-            params["kwargs"] = task_kwargs
-            params.pop("func", None)
-            params.pop("_use_process", None)
-
-        # Build metadata dict
         dispatched_at = task._dispatched_at
         metadata: dict[str, Any] = {
             "task_id": task._task_id,
             "current_attempt": task._current_attempt,
             "dispatched_at": dispatched_at.isoformat() if dispatched_at else None,
-            "queue": config.get("queue"),
+            "queue": queue_name if queue_name is not None else config.get("queue"),
             "max_attempts": config.get("max_attempts"),
             "retry_delay": config.get("retry_delay"),
             "timeout": config.get("timeout"),
             "visibility_timeout": config.get("visibility_timeout"),
         }
 
-        # Add FunctionTask metadata
-        if is_function_task:
+        params: dict[str, Any]
+        if is_function_task_instance(task):
+            func = task.func
+            func_module = wire_module_name(func.__module__)
+            func_name = func.__name__
+            if self._resolve_task_function(func_module, func_name).__wrapped__ is not func:
+                raise InvalidTaskPayload("Function must be defined with @task at module scope")
+            params = {"args": task.args, "kwargs": task.kwargs}
             metadata["func_module"] = func_module
             metadata["func_name"] = func_name
-            if func_file:
-                metadata["func_file"] = func_file
+        else:
+            params = {
+                key: value
+                for key, value in vars(task).items()
+                if key and key != "config" and not key.startswith("_") and not callable(value)
+            }
 
-        # Normalize module name for __main__ modules
-        module_name = task.__class__.__module__
-        if module_name.startswith("__asynctasq_main_"):
-            module_name = "__main__"
-
-        # Build final task dict
+        task_type = type(task)
         task_data: dict[str, Any] = {
-            "class": f"{module_name}.{task.__class__.__name__}",
+            "class": f"{wire_module_name(task_type.__module__)}.{task_type.__name__}",
             "params": params,
             "metadata": metadata,
         }
 
-        # Add class file for reliable deserialization
-        original_file = getattr(task, "_original_class_file", None)
-        if original_file:
-            task_data["class_file"] = original_file
+        data = self.serializer.serialize(task_data)
+        if self._signer is None:
+            self._check_size(len(data))
+            return data
+        self._check_size(len(data) + _SIGNATURE_END)
+        return b"".join((_SIGNATURE_PREFIX, self._signature(data), data))
+
+    def _signature(self, data: bytes | memoryview) -> bytes:
+        assert self._signer is not None
+        signature = self._signer.copy()
+        signature.update(data)
+        return signature.digest()
+
+    def _check_size(self, size: int) -> None:
+        if size > self._max_payload_bytes:
+            raise InvalidTaskPayload("Task message exceeds the configured size limit")
+
+    def _verified_data(self, data: bytes) -> bytes | memoryview:
+        self._check_size(len(data))
+        if self._signer is None:
+            if data.startswith(_SIGNATURE_PREFIX):
+                raise InvalidTaskPayload("A task signing key is required to read signed messages")
+            return data
+
+        if len(data) <= _SIGNATURE_END or not data.startswith(_SIGNATURE_PREFIX):
+            raise InvalidTaskPayload("Task message signature is missing or invalid")
+        view = memoryview(data)
+        body = view[_SIGNATURE_END:]
+        signature = view[len(_SIGNATURE_PREFIX) : _SIGNATURE_END]
+        if not hmac.compare_digest(signature, self._signature(body)):
+            raise InvalidTaskPayload("Task message signature is missing or invalid")
+        return body
+
+    async def _decode_data(self, data: bytes, queue_name: str | None) -> dict[str, Any]:
+        body = self._verified_data(data)
+        if type(self.serializer) is MsgspecSerializer:
+            task_dict = self.serializer.decode_data(body)
         else:
-            try:
-                class_file = inspect.getfile(task.__class__)
-                if class_file and class_file[0] != "<":
-                    task_data["class_file"] = class_file
-            except (TypeError, OSError):
-                pass
+            task_dict = await self.serializer.deserialize(bytes(body))
+        if not isinstance(task_dict, dict):
+            raise InvalidTaskPayload("Task data must be a mapping")
+        if self._signer is not None and queue_name is not None:
+            metadata = task_dict.get("metadata")
+            if not isinstance(metadata, dict) or metadata.get("queue") != queue_name:
+                raise InvalidTaskPayload("Signed task message is for a different queue")
+        return task_dict
 
-        return self.serializer.serialize(task_data)
+    @staticmethod
+    def _resolve_task_function(module_name: str, name: str) -> TaskFunctionWrapper:
+        from asynctasq.tasks.types.function_task import TaskFunctionWrapper
 
-    async def deserialize(self, task_data: bytes) -> BaseTask:
+        try:
+            wrapper = loaded_module_member(module_name, name)
+        except (ImportError, AttributeError) as exc:
+            raise InvalidTaskPayload(
+                "Task function is unavailable; load its application module"
+            ) from exc
+        if not isinstance(wrapper, TaskFunctionWrapper):
+            raise InvalidTaskPayload("Only functions registered with @task can run from the queue")
+        return wrapper
+
+    async def deserialize(self, task_data: bytes, *, queue_name: str | None = None) -> BaseTask:
         """Deserialize bytes to task instance.
 
         Returns:
             Task ready for execution
 
         Raises:
-            ValueError: If FunctionTask metadata missing
-            ImportError: If task class/function cannot be imported
+            InvalidTaskPayload: If the envelope or task reference is invalid
         """
-        # Deserialize bytes to dict
-        task_dict = await self.serializer.deserialize(task_data)
+        task_dict = await self._decode_data(task_data, queue_name)
+        class_path = task_dict.get("class")
+        params = task_dict.get("params")
+        metadata = task_dict.get("metadata")
+        if (
+            not isinstance(class_path, str)
+            or not isinstance(params, dict)
+            or not isinstance(metadata, dict)
+        ):
+            raise InvalidTaskPayload("Task class, parameters, or metadata is missing or invalid")
+        module_name, _, class_name = class_path.rpartition(".")
+        if not module_name or not class_name.isidentifier():
+            raise InvalidTaskPayload("Invalid class path format (expected module.ClassName)")
+        if any(not isinstance(key, str) or not key or key.startswith("_") for key in params):
+            raise InvalidTaskPayload("Invalid task parameter name")
 
-        # Extract components (single dict access)
-        class_path: str = task_dict["class"]
-        params: dict[str, Any] = task_dict["params"]
-        metadata: dict[str, Any] = task_dict["metadata"]
-        class_file: str | None = task_dict.get("class_file")
+        task_id = metadata.get("task_id")
+        if task_id is not None and (
+            not isinstance(task_id, str) or len(task_id) > 256 or not task_id.isprintable()
+        ):
+            raise InvalidTaskPayload("Invalid task ID")
+        if queue_name is not None and task_id is None:
+            raise InvalidTaskPayload("Task ID is required")
+        current_attempt = metadata.get("current_attempt", 0)
+        if type(current_attempt) is not int or current_attempt < 0:
+            raise InvalidTaskPayload("Invalid task attempt count")
+        config_overrides: dict[str, Any] = {}
+        for field in _CONFIG_FIELDS:
+            value = metadata.get(field)
+            if value is not None:
+                if type(value) is not int or value < 0:
+                    raise InvalidTaskPayload(f"Invalid {field} in task metadata")
+                config_overrides[field] = value
+        if "timeout" in metadata and metadata["timeout"] is None:
+            config_overrides["timeout"] = None
+        queue = metadata.get("queue")
+        if queue is not None and (not isinstance(queue, str) or not queue.isprintable()):
+            raise InvalidTaskPayload("Invalid queue in task metadata")
+        if queue_name or queue:
+            config_overrides["queue"] = queue_name or queue
+        try:
+            task_class = loaded_module_member(module_name, class_name)
+        except (ImportError, AttributeError) as exc:
+            raise InvalidTaskPayload(
+                "Task class is unavailable; load its application module"
+            ) from exc
+        if (
+            not isinstance(task_class, type)
+            or not issubclass(task_class, BaseTask)
+            or inspect.isabstract(task_class)
+        ):
+            raise InvalidTaskPayload("Task class must be a concrete BaseTask subclass")
 
-        # Parse class path - validate format first
-        last_dot = class_path.rfind(".")
-        if last_dot <= 0:  # No dot found (-1) or dot at start (0) is invalid
-            raise ValueError(
-                f"Invalid class path format: '{class_path}' (must be 'module.ClassName')"
-            )
-        module_name = class_path[:last_dot]
-        class_name = class_path[last_dot + 1 :]
-
-        # Load module and get class
-        module = self._function_resolver.get_module(module_name, class_file)
-        task_class = getattr(module, class_name)
-
-        # Create task instance
         if is_function_task_class(task_class):
-            # Get func metadata
-            func_module_name = metadata.get("func_module")
+            func_module = metadata.get("func_module")
             func_name = metadata.get("func_name")
-
-            if not func_module_name or not func_name:
-                raise ValueError("FunctionTask missing func_module or func_name in metadata")
-
-            # Restore func reference
-            func = self._function_resolver.get_function_reference(
-                func_module_name, func_name, metadata.get("func_file")
-            )
-
-            # Create FunctionTask
-            task = task_class(func, *params.get("args", ()), **params.get("kwargs", {}))
+            if (
+                not isinstance(func_module, str)
+                or not func_module
+                or not isinstance(func_name, str)
+                or not func_name.isidentifier()
+            ):
+                raise InvalidTaskPayload(
+                    "FunctionTask missing func_module or func_name in metadata"
+                )
+            wrapper = self._resolve_task_function(func_module, func_name)
+            args = params.get("args", ())
+            kwargs = params.get("kwargs", {})
+            if (
+                not isinstance(args, (list, tuple))
+                or not isinstance(kwargs, dict)
+                or any(not isinstance(key, str) or key.startswith("_") for key in kwargs)
+                or not _FUNCTION_RESERVED_NAMES.isdisjoint(kwargs)
+            ):
+                raise InvalidTaskPayload("Invalid FunctionTask arguments")
+            if type(self.serializer) is MsgspecSerializer:
+                kwargs = await self.serializer.restore_params({"args": args, **kwargs})
+                args = kwargs.pop("args")
+            task = wrapper(*args, **kwargs)
         else:
-            task = task_class(**params)
+            if not RESERVED_NAMES.isdisjoint(params):
+                raise InvalidTaskPayload("Task parameters contain a reserved name")
+            if type(self.serializer) is MsgspecSerializer:
+                params = await self.serializer.restore_params(params)
+            try:
+                task = task_class(**params)
+            except (TypeError, ValueError, AttributeError) as exc:
+                raise InvalidTaskPayload(
+                    "Task constructor rejected the message parameters"
+                ) from exc
+            if self._task_modules is not None and isinstance(task, SyncProcessTask):
+                task._process_task_modules = self._task_modules
 
-        # Restore metadata (direct attribute assignment is faster)
-        task._task_id = metadata["task_id"]
-        task._current_attempt = metadata["current_attempt"]
+        task._task_id = task_id
+        task._current_attempt = current_attempt
 
         # Parse dispatched_at
         dispatched_at_str = metadata.get("dispatched_at")
@@ -192,18 +275,7 @@ class TaskSerializer:
         else:
             task._dispatched_at = None
 
-        # Restore config (inline dict construction is faster than TaskConfig factory)
-        task.config = {  # type: ignore[assignment]
-            "queue": metadata["queue"],
-            "max_attempts": metadata.get("max_attempts"),
-            "retry_delay": metadata["retry_delay"],
-            "timeout": metadata["timeout"],
-            "visibility_timeout": metadata.get("visibility_timeout"),
-        }
-
-        # Store class_file for re-serialization
-        if class_file:
-            task._original_class_file = class_file  # type: ignore[attr-defined]
+        task.config = cast("TaskConfig", {**task.config, **config_overrides})
 
         return task
 
@@ -215,4 +287,18 @@ class TaskSerializer:
         Returns:
             TaskInfo model with extracted metadata
         """
-        return await self._task_info_converter.convert(raw_bytes, queue_name, status)
+        try:
+            task_dict = await self._decode_data(raw_bytes, queue_name)
+            return self._task_info_converter.convert(task_dict, queue_name, status)
+        except Exception:
+            return self._task_info_converter.unknown_task(queue_name, status)
+
+    async def get_task_id(self, raw_bytes: bytes, queue_name: str) -> str | None:
+        """Read an ID for a repository lookup without restoring task arguments."""
+        try:
+            data = await self._decode_data(raw_bytes, queue_name)
+            metadata = data.get("metadata", data)
+            task_id = metadata.get("task_id", metadata.get("id"))
+        except Exception:
+            return None
+        return task_id if isinstance(task_id, str) else None

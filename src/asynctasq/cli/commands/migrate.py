@@ -6,6 +6,12 @@ import argparse
 import logging
 from typing import Any
 
+from asynctasq.drivers._sql import (
+    mysql_connection_kwargs,
+    postgres_connection_kwargs,
+    validate_table_name,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -22,9 +28,8 @@ class PostgresMigrator:
         Args:
             config: Configuration object with PostgreSQL settings
         """
-        self.dsn = config.postgres.dsn
-        self.queue_table = config.postgres.queue_table
-        self.dead_letter_table = config.postgres.dead_letter_table
+        self.queue_table = validate_table_name(config.postgres.queue_table)
+        self.dead_letter_table = validate_table_name(config.postgres.dead_letter_table)
 
     async def check_table_exists(self, conn: Any, table_name: str) -> bool:
         """Check if a table exists in the database.
@@ -40,7 +45,7 @@ class PostgresMigrator:
             """
             SELECT EXISTS (
                 SELECT FROM information_schema.tables
-                WHERE table_name = $1
+                WHERE table_schema = current_schema() AND table_name = lower($1)
             )
             """,
             table_name,
@@ -66,7 +71,8 @@ class PostgresMigrator:
             """
             SELECT EXISTS (
                 SELECT FROM pg_indexes
-                WHERE tablename = $1 AND indexname = $2
+                WHERE schemaname = current_schema()
+                  AND tablename = lower($1) AND indexname = lower($2)
             )
             """,
             self.queue_table,
@@ -176,9 +182,8 @@ class MySQLMigrator:
         Args:
             config: Configuration object with MySQL settings
         """
-        self.dsn = config.mysql.dsn
-        self.queue_table = config.mysql.queue_table
-        self.dead_letter_table = config.mysql.dead_letter_table
+        self.queue_table = validate_table_name(config.mysql.queue_table)
+        self.dead_letter_table = validate_table_name(config.mysql.dead_letter_table)
 
     async def check_table_exists(self, cursor: Any, table_name: str) -> bool:
         """Check if a table exists in the database.
@@ -354,7 +359,6 @@ async def _run_postgres_migration(config: Any, dry_run: bool, force: bool) -> No
     migrator = PostgresMigrator(config)
 
     logger.info("🚀 PostgreSQL Schema Migration")
-    logger.info(f"  DSN: {config.postgres.dsn}")
     logger.info(f"  Queue table: {config.postgres.queue_table}")
     logger.info(f"  Dead letter table: {config.postgres.dead_letter_table}")
     logger.info("")
@@ -362,7 +366,7 @@ async def _run_postgres_migration(config: Any, dry_run: bool, force: bool) -> No
     conn = None
     try:
         # Use single connection instead of pool for one-time operation
-        conn = await asyncpg.connect(dsn=config.postgres.dsn)
+        conn = await asyncpg.connect(**postgres_connection_kwargs(config.postgres.dsn))
 
         if not force and not dry_run:
             # Check if migration is needed
@@ -400,28 +404,28 @@ async def _run_postgres_migration(config: Any, dry_run: bool, force: bool) -> No
             missing = [k for k, v in verification.items() if not v]
             raise MigrationError(f"Schema verification failed. Missing: {', '.join(missing)}")
 
+    except MigrationError:
+        raise
     except asyncpg.PostgresError as e:
         error_msg = str(e)
         if "does not exist" in error_msg:
             raise MigrationError(
-                f"Database connection failed: {error_msg}\n"
-                f"Please ensure PostgreSQL is running and the database exists.\n"
-                f"You may need to create the database first: CREATE DATABASE <dbname>;"
+                "Database connection failed.\n"
+                "Please ensure PostgreSQL is running and the database exists.\n"
+                "You may need to create the database first: CREATE DATABASE <dbname>;"
             ) from e
         elif "authentication failed" in error_msg or "password" in error_msg:
             raise MigrationError(
-                f"Authentication failed: {error_msg}\n"
-                f"Please check your PostgreSQL credentials in the DSN."
+                "Authentication failed.\nPlease check your PostgreSQL credentials in the DSN."
             ) from e
         elif "could not connect" in error_msg or "Connection refused" in error_msg:
             raise MigrationError(
-                f"Connection failed: {error_msg}\n"
-                f"Please ensure PostgreSQL is running and accessible."
+                "Connection failed.\nPlease ensure PostgreSQL is running and accessible."
             ) from e
         else:
-            raise MigrationError(f"PostgreSQL error during migration: {error_msg}") from e
+            raise MigrationError(f"PostgreSQL error during migration ({type(e).__name__})") from e
     except Exception as e:
-        raise MigrationError(f"Unexpected error during migration: {e}") from e
+        raise MigrationError(f"Unexpected error during migration ({type(e).__name__})") from e
     finally:
         if conn:
             await conn.close()
@@ -441,27 +445,14 @@ async def _run_mysql_migration(config: Any, dry_run: bool, force: bool) -> None:
     migrator = MySQLMigrator(config)
 
     logger.info("🚀 MySQL Schema Migration")
-    logger.info(f"  DSN: {config.mysql.dsn}")
     logger.info(f"  Queue table: {config.mysql.queue_table}")
     logger.info(f"  Dead letter table: {config.mysql.dead_letter_table}")
     logger.info("")
 
     conn = None
     try:
-        # Parse connection parameters
-        from urllib.parse import urlparse
-
-        parsed = urlparse(config.mysql.dsn)
-        conn_params = {
-            "host": parsed.hostname or "localhost",
-            "port": parsed.port or 3306,
-            "user": parsed.username or "root",
-            "password": parsed.password or "",
-            "db": parsed.path.lstrip("/") if parsed.path else "test_db",
-        }
-
         # Use single connection instead of pool for one-time operation
-        conn = await asyncmy.connect(**conn_params)
+        conn = await asyncmy.connect(**mysql_connection_kwargs(config.mysql.dsn))
 
         async with conn.cursor() as cursor:
             if not force and not dry_run:
@@ -501,27 +492,28 @@ async def _run_mysql_migration(config: Any, dry_run: bool, force: bool) -> None:
                 missing = [k for k, v in verification.items() if not v]
                 raise MigrationError(f"Schema verification failed. Missing: {', '.join(missing)}")
 
+    except MigrationError:
+        raise
     except AsyncmyError as e:
         error_msg = str(e)
         if "Unknown database" in error_msg:
             raise MigrationError(
-                f"Database connection failed: {error_msg}\n"
-                f"Please ensure MySQL is running and the database exists.\n"
-                f"You may need to create the database first: CREATE DATABASE <dbname>;"
+                "Database connection failed.\n"
+                "Please ensure MySQL is running and the database exists.\n"
+                "You may need to create the database first: CREATE DATABASE <dbname>;"
             ) from e
         elif "Access denied" in error_msg:
             raise MigrationError(
-                f"Authentication failed: {error_msg}\n"
-                f"Please check your MySQL credentials in the DSN."
+                "Authentication failed.\nPlease check your MySQL credentials in the DSN."
             ) from e
         elif "Can't connect" in error_msg or "Connection refused" in error_msg:
             raise MigrationError(
-                f"Connection failed: {error_msg}\nPlease ensure MySQL is running and accessible."
+                "Connection failed.\nPlease ensure MySQL is running and accessible."
             ) from e
         else:
-            raise MigrationError(f"MySQL error during migration: {error_msg}") from e
+            raise MigrationError(f"MySQL error during migration ({type(e).__name__})") from e
     except Exception as e:
-        raise MigrationError(f"Unexpected error during migration: {e}") from e
+        raise MigrationError(f"Unexpected error during migration ({type(e).__name__})") from e
     finally:
         if conn:
             await conn.ensure_closed()

@@ -742,34 +742,12 @@ class TestMsgspecSerializerOptimizations:
     def serializer(self) -> MsgspecSerializer:
         return MsgspecSerializer()
 
-    def test_buffer_reuse(self, serializer: MsgspecSerializer) -> None:
-        """Test that internal buffer is reused across serialize calls."""
-        # Get buffer id before serialization
-        buffer_id = id(serializer._buffer)
-
-        # Serialize multiple times
-        for i in range(10):
-            serializer.serialize({"value": i})
-
-        # Buffer should be the same object (reused)
-        assert id(serializer._buffer) == buffer_id
-
-    def test_buffer_grows_for_large_payloads(self, serializer: MsgspecSerializer) -> None:
-        """Test that buffer grows for large payloads."""
-        # Start with small buffer
-        initial_capacity = len(serializer._buffer)
-
-        # Serialize a large payload
-        large_data = {"items": list(range(10000))}
-        serializer.serialize(large_data)
-
-        # Buffer should have grown
-        assert len(serializer._buffer) > initial_capacity
-
-    def test_async_markers_cached(self, serializer: MsgspecSerializer) -> None:
-        """Test that async hook markers are pre-cached."""
-        # Should have async markers from ORM hooks
-        assert isinstance(serializer._async_markers, frozenset)
+    @pytest.mark.asyncio
+    async def test_messages_survive_later_encodes(self, serializer: MsgspecSerializer) -> None:
+        first = serializer.serialize({"first": "x" * 65536})
+        second = serializer.serialize({"second": "y"})
+        assert await serializer.deserialize(first) == {"first": "x" * 65536}
+        assert await serializer.deserialize(second) == {"second": "y"}
 
     def test_encoder_decoder_reuse(self, serializer: MsgspecSerializer) -> None:
         """Test that encoder and decoder instances are reused."""
@@ -886,11 +864,11 @@ class TestMsgspecSerializerHookManagement:
         result = serializer.unregister_hook("__nonexistent__")
         assert result is None
 
-    def test_async_markers_updated_on_register(self, serializer: MsgspecSerializer) -> None:
-        """Test async markers are updated when hook is registered."""
+    @pytest.mark.asyncio
+    async def test_async_hooks_registered_directly_are_used_for_restoring_params(
+        self, serializer: MsgspecSerializer
+    ) -> None:
         from asynctasq.serializers.hooks import AsyncTypeHook
-
-        initial_markers = serializer._async_markers.copy()
 
         class AsyncTestHook(AsyncTypeHook[str]):
             type_key = "__async_test_hook__"
@@ -905,11 +883,10 @@ class TestMsgspecSerializerHookManagement:
             async def decode_async(self, data: dict[str, Any]) -> str:
                 return data[self.type_key]
 
-        serializer.register_hook(AsyncTestHook())
-
-        # Async markers should now include the new hook
-        assert "__async_test_hook__" in serializer._async_markers
-        assert len(serializer._async_markers) > len(initial_markers)
+        hook = AsyncTestHook()
+        serializer.registry.register(hook)
+        params = {"value": {hook.type_key: "works"}}
+        assert await serializer.restore_params(params) == {"value": "works"}
 
 
 class TestMsgspecSerializerPipeline:
@@ -984,43 +961,43 @@ class TestMsgspecEncHookCoverage:
 
 
 class TestMsgspecAsyncProcessingBranches:
-    """Test _needs_async_impl and _decode_async_types branches."""
+    """Test _needs_async_processing and _decode_async_types branches."""
 
     @pytest.fixture
     def serializer(self) -> MsgspecSerializer:
         return MsgspecSerializer()
 
     def test_needs_async_with_nested_list(self, serializer: MsgspecSerializer) -> None:
-        """Test _needs_async_impl with nested list structure."""
+        """Test _needs_async_processing with nested list structure."""
         # Create data with nested list containing dict - should recurse into list
         data = [[{"key": "value"}], {"other": 1}]
         # Should return False since no async markers present
-        assert not serializer._needs_async_impl(data)
+        assert not serializer._needs_async_processing(data)
 
     def test_needs_async_with_nested_tuple(self, serializer: MsgspecSerializer) -> None:
-        """Test _needs_async_impl with nested tuple structure."""
+        """Test _needs_async_processing with nested tuple structure."""
         data = ({"key": "value"}, ({"nested": "dict"},))
-        assert not serializer._needs_async_impl(data)
+        assert not serializer._needs_async_processing(data)
 
     def test_needs_async_with_nested_dict_in_list(self, serializer: MsgspecSerializer) -> None:
-        """Test _needs_async_impl with deeply nested dict in list."""
+        """Test _needs_async_processing with deeply nested dict in list."""
         data = [[[{"deep": {"nested": "value"}}]]]
-        assert not serializer._needs_async_impl(data)
+        assert not serializer._needs_async_processing(data)
 
     def test_needs_async_with_dict_values_as_containers(
         self, serializer: MsgspecSerializer
     ) -> None:
-        """Test _needs_async_impl checks dict values that are containers."""
+        """Test _needs_async_processing checks dict values that are containers."""
         data = {"outer": {"inner": [{"deep": "value"}]}}
-        assert not serializer._needs_async_impl(data)
+        assert not serializer._needs_async_processing(data)
 
     def test_needs_async_returns_false_for_primitive(self, serializer: MsgspecSerializer) -> None:
-        """Test _needs_async_impl returns False for primitive values."""
-        assert not serializer._needs_async_impl("string")
-        assert not serializer._needs_async_impl(42)
-        assert not serializer._needs_async_impl(3.14)
-        assert not serializer._needs_async_impl(True)
-        assert not serializer._needs_async_impl(None)
+        """Test _needs_async_processing returns False for primitive values."""
+        assert not serializer._needs_async_processing("string")
+        assert not serializer._needs_async_processing(42)
+        assert not serializer._needs_async_processing(3.14)
+        assert not serializer._needs_async_processing(True)
+        assert not serializer._needs_async_processing(None)
 
     @pytest.mark.asyncio
     async def test_decode_async_with_empty_dict(self, serializer: MsgspecSerializer) -> None:
@@ -1294,7 +1271,7 @@ class TestMsgspecExtHookUnknownCode:
         """Test that ext_hook raises NotImplementedError for unknown ext codes."""
         from asynctasq.serializers.msgspec_serializer import _create_ext_hook
 
-        ext_hook = _create_ext_hook(serializer.registry)
+        ext_hook = _create_ext_hook()
 
         # Use an unknown extension code (99)
         with pytest.raises(NotImplementedError, match="Extension type code 99 is not supported"):

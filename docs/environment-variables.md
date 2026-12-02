@@ -124,6 +124,16 @@ This section documents the environment variable formats for AsyncTasQ configurat
 ASYNCTASQ_DRIVER=redis  # Options: redis, sqs, postgres, mysql, rabbitmq
 ```
 
+#### Task Message Settings
+
+| Variable | Value | Default |
+| -------- | ----- | ------- |
+| `ASYNCTASQ_TASK_MODULES` | JSON array of modules the worker imports at startup | `[]` |
+| `ASYNCTASQ_TASK_SIGNING_KEY` | Secret key generated from 32 random bytes and encoded as 64 hex characters | Unset |
+| `ASYNCTASQ_MAX_TASK_PAYLOAD_BYTES` | Maximum size of an encoded task message, including its signature | `16777216` |
+
+See the [queue security guide](best-practices.md#queue-security) for signing and key rotation.
+
 ### Redis Driver
 
 For complete Redis driver documentation including features, setup, and best practices, see [Queue Drivers - Redis Driver](queue-drivers.md#redis-driver).

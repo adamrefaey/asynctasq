@@ -5,10 +5,11 @@ This service wraps a driver and converts raw data from the driver
 into typed models (QueueStats, WorkerInfo, TaskInfo) for monitoring purposes.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from asynctasq.config import Config
 from asynctasq.core.models import QueueStats, TaskInfo, WorkerInfo
 from asynctasq.tasks.services.executor import TaskExecutor
 from asynctasq.tasks.services.repository import TaskRepository
@@ -32,12 +33,13 @@ class MonitoringService:
 
     driver: "BaseDriver"
     serializer: "BaseSerializer | None" = None
+    config: InitVar[Config | None] = field(default=None, kw_only=True)
     _task_serializer: TaskSerializer = field(init=False)
     _task_executor: TaskExecutor = field(init=False)
     _task_repository: TaskRepository = field(init=False)
 
-    def __post_init__(self) -> None:
-        self._task_serializer = TaskSerializer(self.serializer)
+    def __post_init__(self, config: Config | None) -> None:
+        self._task_serializer = TaskSerializer(self.serializer, config=config or Config.get())
         self._task_repository = TaskRepository(self.driver, self._task_serializer)
         self._task_executor = TaskExecutor(
             self.driver, self._task_serializer, self._task_repository
@@ -108,7 +110,10 @@ class MonitoringService:
                     except ValueError:
                         pass
                 elif isinstance(hb, (int, float)):
-                    last_heartbeat = datetime.fromtimestamp(hb, UTC)
+                    try:
+                        last_heartbeat = datetime.fromtimestamp(hb, UTC)
+                    except (ValueError, OSError, OverflowError):
+                        pass
 
             workers.append(
                 WorkerInfo(

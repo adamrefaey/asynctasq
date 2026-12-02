@@ -292,8 +292,9 @@ class TestMySQLDriverWithRealMySQL:
             assert receipt is not None
 
             # Verify task data via database
-            task_id = mysql_driver._receipt_handles.get(receipt)
-            assert task_id is not None
+            lease = mysql_driver._receipt_handles.get("default", receipt)
+            assert lease is not None
+            task_id, _ = lease
             async with mysql_driver.pool.acquire() as conn:
                 async with conn.cursor() as cursor:
                     await cursor.execute(
@@ -322,18 +323,13 @@ class TestMySQLDriverWithRealMySQL:
         # Assert
         async with mysql_conn.cursor() as cursor:
             await cursor.execute(
-                f"SELECT available_at FROM {TEST_QUEUE_TABLE} WHERE queue_name = %s", ("default",)
+                f"SELECT UNIX_TIMESTAMP(available_at) FROM {TEST_QUEUE_TABLE} WHERE queue_name = %s",
+                ("default",),
             )
             result = await cursor.fetchone()
             assert result is not None
 
-            # Calculate expected time
-            # MySQL DATETIME is timezone-naive, so we need to treat it as UTC
-            available_at_dt = result[0]
-            if available_at_dt.tzinfo is None:
-                # Make it UTC-aware if it's naive
-                available_at_dt = available_at_dt.replace(tzinfo=UTC)
-            available_at = available_at_dt.timestamp()
+            available_at = float(result[0])
             expected_time = before_time + delay_seconds
             assert abs(available_at - expected_time) < 2.0  # Within 2 seconds tolerance
 
@@ -367,8 +363,9 @@ class TestMySQLDriverWithRealMySQL:
         assert receipt is not None
 
         # Assert
-        task_id = mysql_driver._receipt_handles.get(receipt)
-        assert task_id is not None
+        lease = mysql_driver._receipt_handles.get("default", receipt)
+        assert lease is not None
+        task_id, _ = lease
         async with mysql_conn.cursor() as cursor:
             await cursor.execute(
                 f"SELECT status, locked_until FROM {TEST_QUEUE_TABLE} WHERE id = %s", (task_id,)
@@ -449,7 +446,7 @@ class TestMySQLDriverWithRealMySQL:
             assert count == 0
 
         # Receipt handle should be cleared
-        assert receipt not in mysql_driver._receipt_handles
+        assert mysql_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_nack_requeues_task(
@@ -477,7 +474,7 @@ class TestMySQLDriverWithRealMySQL:
             assert result[1] == "pending"
 
         # Receipt handle should be cleared
-        assert receipt not in mysql_driver._receipt_handles
+        assert mysql_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_nack_moves_to_dead_letter_after_max_attempts(
@@ -617,33 +614,32 @@ class TestMySQLDriverWithRealMySQL:
         await mysql_driver.ack("default", receipt)
 
     @mark.asyncio
-    async def test_dequeue_recovers_stuck_tasks(
-        self, mysql_driver: MySQLDriver, mysql_conn: asyncmy.Connection
+    @mark.parametrize("settle", ["ack", "nack", "mark_failed"])
+    async def test_stale_receipt_cannot_settle_reclaimed_task(
+        self, mysql_driver: MySQLDriver, mysql_conn: asyncmy.Connection, settle: str
     ) -> None:
-        """dequeue() should recover tasks where locked_until has expired."""
-        # Arrange
-        await mysql_driver.enqueue("default", b"stuck_task", delay_seconds=0)
-
-        # Manually set a task to pending with expired locked_until (simulating stuck task)
+        await mysql_driver.enqueue("default", b"stuck_task")
+        expired = await mysql_driver.dequeue("default")
+        assert expired is not None
         async with mysql_conn.cursor() as cursor:
             await cursor.execute(
                 f"""
                 UPDATE {TEST_QUEUE_TABLE}
-                SET status = 'pending',
-                    locked_until = DATE_SUB(NOW(6), INTERVAL 1 SECOND)
+                SET locked_until = DATE_SUB(NOW(6), INTERVAL 1 SECOND)
                 WHERE queue_name = %s
                 """,
                 ("default",),
             )
 
-        # Act - should recover the stuck task
-        receipt = await mysql_driver.dequeue("default", poll_seconds=0)
+        current = await mysql_driver.dequeue("default")
+        assert current is not None
+        assert current == expired and current is not expired
 
-        # Assert
-        assert receipt is not None
-
-        # Cleanup
-        await mysql_driver.ack("default", receipt)
+        await getattr(mysql_driver, settle)("default", expired)
+        assert await mysql_driver.get_running_tasks() == [(b"stuck_task", "default")]
+        assert await mysql_driver.get_tasks(status="failed", queue="default") == ([], 0)
+        await mysql_driver.ack("default", current)
+        assert not await mysql_driver.get_running_tasks()
 
     @mark.asyncio
     async def test_nack_with_exponential_backoff(
@@ -745,7 +741,7 @@ class TestMySQLDriverWithRealMySQL:
         await mysql_driver.enqueue("default", b"task", delay_seconds=0)
         receipt = await mysql_driver.dequeue("default", poll_seconds=0)
         assert receipt is not None
-        assert receipt in mysql_driver._receipt_handles
+        assert mysql_driver._receipt_handles.get("default", receipt) is not None
 
         # Act
         await mysql_driver.disconnect()
@@ -757,49 +753,6 @@ class TestMySQLDriverWithRealMySQL:
         # Reconnect for cleanup
         await mysql_driver.connect()
         await mysql_driver.init_schema()
-
-    @mark.asyncio
-    async def test_dsn_parsing_edge_cases(self, mysql_dsn: str) -> None:
-        """Test DSN parsing methods with various edge cases."""
-        # Test host parsing edge cases
-        driver1 = MySQLDriver(dsn="mysql://user:pass@hostname/dbname")
-        assert driver1._parse_host() == "hostname"
-
-        driver2 = MySQLDriver(dsn="mysql://user:pass@hostname:3306/dbname")
-        assert driver2._parse_host() == "hostname"
-        assert driver2._parse_port() == 3306
-
-        driver3 = MySQLDriver(dsn="mysql://user:pass@hostname/dbname")
-        assert driver3._parse_port() == 3306  # Default port
-
-        # Test host parsing without port or slash (line 79)
-        driver_host_only = MySQLDriver(dsn="mysql://user:pass@hostname")
-        assert driver_host_only._parse_host() == "hostname"
-
-        # Test user parsing
-        driver4 = MySQLDriver(dsn="mysql://useronly@hostname/dbname")
-        assert driver4._parse_user() == "useronly"
-
-        driver5 = MySQLDriver(dsn="mysql://user:pass@hostname/dbname")
-        assert driver5._parse_user() == "user"
-        assert driver5._parse_password() == "pass"
-
-        # Test password parsing edge case
-        driver6 = MySQLDriver(dsn="mysql://user@hostname/dbname")
-        assert driver6._parse_password() == ""
-
-        # Test database parsing
-        driver7 = MySQLDriver(dsn="mysql://user:pass@hostname/dbname")
-        assert driver7._parse_database() == "dbname"
-
-        driver8 = MySQLDriver(dsn="mysql://user:pass@hostname/dbname?param=value")
-        assert driver8._parse_database() == "dbname"
-
-        # Test DSN without protocol
-        driver9 = MySQLDriver(dsn="user:pass@hostname:3306/dbname")
-        assert driver9._parse_host() == "localhost"  # Default
-        assert driver9._parse_user() == "root"  # Default
-        assert driver9._parse_database() == "test_db"  # Default
 
     @mark.asyncio
     async def test_get_queue_size_with_processing_tasks(
@@ -1013,10 +966,12 @@ class TestMySQLDriverWithRealMySQL:
 
         # Force max attempts exceeded by updating current_attempt to max in DB then nack
         max_attempts = 3  # Default task max_attempts
+        lease = mysql_driver._receipt_handles.get("mqueue", receipt)
+        assert lease is not None
         async with mysql_conn.cursor() as cursor:
             await cursor.execute(
                 f"UPDATE {TEST_QUEUE_TABLE} SET current_attempt = %s WHERE id = %s",
-                (max_attempts, mysql_driver._receipt_handles[receipt]),
+                (max_attempts, lease[0]),
             )
 
         await mysql_driver.nack("mqueue", receipt)

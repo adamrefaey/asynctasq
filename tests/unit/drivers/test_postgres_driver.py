@@ -1,8 +1,40 @@
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from pytest import mark
 
+from asynctasq.drivers._receipts import DeliveryReceipts
 from asynctasq.drivers.postgres_driver import PostgresDriver
+
+_LOCKED_UNTIL = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+@mark.unit
+def test_identical_body_deliveries_have_distinct_receipts() -> None:
+    receipts = DeliveryReceipts[int]()
+    body = b"same payload"
+    first = receipts.add("queue", body, 1)
+    second = receipts.add("queue", body, 2)
+    third = receipts.add("other-queue", body, 3)
+
+    assert first == second == third == body
+    assert receipts.get("queue", first) == 1
+    assert receipts.get("queue", second) == 2
+    assert receipts.get("queue", third) is None
+    receipts.discard("queue", first)
+    assert receipts.get("queue", first) is None
+    assert receipts.get("queue", second) == 2
+    assert receipts.get("other-queue", third) == 3
+
+
+@mark.unit
+def test_queue_table_names_are_validated_on_assignment() -> None:
+    from pytest import raises
+
+    driver = PostgresDriver(queue_table="custom_queue")
+    with raises(ValueError, match="Queue table names"):
+        driver.queue_table = "invalid name"
+    assert driver.queue_table == "custom_queue"
 
 
 @mark.unit
@@ -255,23 +287,10 @@ class TestPostgresDriverAutoConnect:
     async def test_dequeue_auto_connects(self, mock_create_pool: AsyncMock) -> None:
         """Test dequeue calls connect when pool is None."""
         mock_pool = AsyncMock()
-        mock_conn = AsyncMock()
         mock_create_pool.return_value = mock_pool
 
-        # Mock the acquire context manager
-        mock_acquire_context = MagicMock()
-        mock_acquire_context.__aenter__ = AsyncMock(return_value=mock_conn)
-        mock_acquire_context.__aexit__ = AsyncMock(return_value=None)
-        mock_pool.acquire = MagicMock(return_value=mock_acquire_context)
-
-        # Mock transaction context manager
-        tx_ctx = MagicMock()
-        tx_ctx.__aenter__ = AsyncMock(return_value=None)
-        tx_ctx.__aexit__ = AsyncMock(return_value=None)
-        mock_conn.transaction = MagicMock(return_value=tx_ctx)
-
         # Mock fetchrow to return None (no tasks)
-        mock_conn.fetchrow.return_value = None
+        mock_pool.fetchrow.return_value = None
 
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         result = await driver.dequeue("test_queue")
@@ -370,32 +389,21 @@ class TestPostgresDriverEnqueueDequeue:
         """Test dequeue returns available task."""
         mock_pool = AsyncMock()
         mock_create_pool.return_value = mock_pool
-        mock_conn = AsyncMock()
-        mock_acquire_context = MagicMock()
-        mock_acquire_context.__aenter__ = AsyncMock(return_value=mock_conn)
-        mock_acquire_context.__aexit__ = AsyncMock(return_value=None)
-        mock_pool.acquire = MagicMock(return_value=mock_acquire_context)
-
-        tx_ctx = MagicMock()
-        tx_ctx.__aenter__ = AsyncMock(return_value=None)
-        tx_ctx.__aexit__ = AsyncMock(return_value=None)
-        mock_conn.transaction = MagicMock(return_value=tx_ctx)
 
         # Mock fetchrow to return a task
-        mock_conn.fetchrow.return_value = {
+        mock_pool.fetchrow.return_value = {
             "id": 1,
             "payload": b"task_data",
-            "current_attempt": 1,
-            "max_attempts": 3,
-            "visibility_timeout_seconds": 300,
+            "locked_until": _LOCKED_UNTIL,
         }
 
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         result = await driver.dequeue("test_queue")
 
         assert result == b"task_data"
-        # Should have updated the task status and locked_until
-        assert mock_conn.execute.call_count == 1
+        assert result is not None
+        assert driver._receipt_handles.get("test_queue", result) == (1, _LOCKED_UNTIL)
+        mock_pool.fetchrow.assert_awaited_once()
 
     @mark.asyncio
     @patch("asynctasq.drivers.postgres_driver.create_pool", new_callable=AsyncMock)
@@ -404,26 +412,14 @@ class TestPostgresDriverEnqueueDequeue:
 
         mock_pool = AsyncMock()
         mock_create_pool.return_value = mock_pool
-        mock_conn = AsyncMock()
-        mock_acquire_context = MagicMock()
-        mock_acquire_context.__aenter__ = AsyncMock(return_value=mock_conn)
-        mock_acquire_context.__aexit__ = AsyncMock(return_value=None)
-        mock_pool.acquire = MagicMock(return_value=mock_acquire_context)
-
-        tx_ctx = MagicMock()
-        tx_ctx.__aenter__ = AsyncMock(return_value=None)
-        tx_ctx.__aexit__ = AsyncMock(return_value=None)
-        mock_conn.transaction = MagicMock(return_value=tx_ctx)
 
         # First call returns None, second returns a task
-        mock_conn.fetchrow.side_effect = [
+        mock_pool.fetchrow.side_effect = [
             None,
             {
                 "id": 1,
                 "payload": b"task_data",
-                "current_attempt": 1,
-                "max_attempts": 3,
-                "visibility_timeout_seconds": 300,
+                "locked_until": _LOCKED_UNTIL,
             },
         ]
 
@@ -432,7 +428,7 @@ class TestPostgresDriverEnqueueDequeue:
 
         assert result == b"task_data"
         # Should have called fetchrow twice
-        assert mock_conn.fetchrow.call_count == 2
+        assert mock_pool.fetchrow.call_count == 2
 
     @mark.asyncio
     @patch("asynctasq.drivers.postgres_driver.create_pool", new_callable=AsyncMock)
@@ -448,14 +444,14 @@ class TestPostgresDriverEnqueueDequeue:
 
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         driver.pool = mock_pool
-        driver._receipt_handles[b"receipt"] = 1
+        driver._receipt_handles.add("test_queue", b"receipt", (1, _LOCKED_UNTIL))
 
         await driver.ack("test_queue", b"receipt")
 
         mock_pool.execute.assert_called_once()
         sql, *params = mock_pool.execute.call_args[0]
         assert "DELETE FROM task_queue" in sql
-        assert params[0] == 1
+        assert params == [1, _LOCKED_UNTIL]
 
     @mark.asyncio
     @patch("asynctasq.drivers.postgres_driver.create_pool", new_callable=AsyncMock)
@@ -476,7 +472,7 @@ class TestPostgresDriverEnqueueDequeue:
 
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         driver.pool = mock_pool
-        driver._receipt_handles[b"receipt"] = 1
+        driver._receipt_handles.add("test_queue", b"receipt", (1, _LOCKED_UNTIL))
 
         # Mock fetchrow to return task info
         mock_conn.fetchrow.return_value = {
@@ -510,7 +506,7 @@ class TestPostgresDriverEnqueueDequeue:
 
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         driver.pool = mock_pool
-        driver._receipt_handles[b"receipt"] = 1
+        driver._receipt_handles.add("test_queue", b"receipt", (1, _LOCKED_UNTIL))
 
         # Mock fetchrow to return task at max attempts
         mock_conn.fetchrow.return_value = {
@@ -544,7 +540,7 @@ class TestPostgresDriverEnqueueDequeue:
 
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         driver.pool = mock_pool
-        driver._receipt_handles[b"receipt"] = 1
+        driver._receipt_handles.add("test_queue", b"receipt", (1, _LOCKED_UNTIL))
 
         await driver.mark_failed("test_queue", b"receipt")
 
@@ -625,7 +621,7 @@ class TestPostgresDriverAckWithKeepCompleted:
         )
         mock_pool = AsyncMock()
         driver.pool = mock_pool
-        driver._receipt_handles = {b"receipt": 1}
+        driver._receipt_handles.add("test_queue", b"receipt", (1, _LOCKED_UNTIL))
 
         await driver.ack("test_queue", b"receipt")
 
@@ -643,7 +639,7 @@ class TestPostgresDriverAckWithKeepCompleted:
         )
         mock_pool = AsyncMock()
         driver.pool = mock_pool
-        driver._receipt_handles = {b"receipt": 1}
+        driver._receipt_handles.add("test_queue", b"receipt", (1, _LOCKED_UNTIL))
 
         await driver.ack("test_queue", b"receipt")
 
@@ -663,7 +659,7 @@ class TestPostgresDriverNackEdgeCases:
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         mock_pool = AsyncMock()
         driver.pool = mock_pool
-        driver._receipt_handles = {}
+        driver._receipt_handles.clear()
 
         # Should not raise
         await driver.nack("test_queue", b"unknown_receipt")
@@ -689,7 +685,7 @@ class TestPostgresDriverNackEdgeCases:
         mock_conn.transaction = MagicMock(return_value=tx_ctx)
 
         driver.pool = mock_pool
-        driver._receipt_handles = {b"receipt": 1}
+        driver._receipt_handles.add("test_queue", b"receipt", (1, _LOCKED_UNTIL))
 
         # Mock fetchrow to return task below max attempts
         mock_conn.fetchrow.return_value = {
@@ -718,7 +714,7 @@ class TestPostgresDriverMarkFailedEdgeCases:
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         mock_pool = AsyncMock()
         driver.pool = mock_pool
-        driver._receipt_handles = {}
+        driver._receipt_handles.clear()
 
         # Should not raise
         await driver.mark_failed("test_queue", b"unknown_receipt")

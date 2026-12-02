@@ -225,7 +225,11 @@ class RedisEventEmitter(EventEmitter):
         if self._client is None:
             from redis.asyncio import Redis
 
-            self._client = Redis.from_url(self.redis_url, decode_responses=False)
+            from asynctasq.drivers.redis_driver import redis_tls_options
+
+            self._client = Redis.from_url(
+                self.redis_url, decode_responses=False, **redis_tls_options(self.redis_url)
+            )
 
     def _serialize_event(self, event: TaskEvent | WorkerEvent) -> bytes:
         """Serialize an event to msgpack bytes using msgspec.

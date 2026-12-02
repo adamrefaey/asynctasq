@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Any
+from typing import Any, ClassVar
 
 
 class BaseDriver(ABC):
@@ -13,6 +13,8 @@ class BaseDriver(ABC):
         Monitoring methods yield raw data (dicts/tuples) rather than models.
         Use MonitoringService to convert raw data to typed models.
     """
+
+    max_delay_seconds: ClassVar[int | None] = None
 
     @abstractmethod
     async def connect(self) -> None:
@@ -82,6 +84,7 @@ class BaseDriver(ABC):
             ConnectionError: If not connected to backend
 
         Note:
+            - Pass the returned bytes object directly to ack or nack as the delivery receipt.
             - poll_seconds=0: Non-blocking, returns immediately
             - poll_seconds>0: Polls up to poll_seconds seconds waiting for task
             - For delayed tasks, only returns tasks past their delay time
@@ -94,7 +97,7 @@ class BaseDriver(ABC):
 
         Args:
             queue_name: Name of the queue
-            receipt_handle: Driver-specific identifier for the message
+            receipt_handle: The bytes object returned by dequeue for this delivery
 
         Raises:
             ValueError: If receipt_handle is invalid or expired
@@ -127,7 +130,7 @@ class BaseDriver(ABC):
 
         Args:
             queue_name: Name of the queue
-            receipt_handle: Driver-specific identifier for the message
+            receipt_handle: The bytes object returned by dequeue for this delivery
 
         Raises:
             ValueError: If receipt_handle is invalid or expired

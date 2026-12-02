@@ -46,6 +46,7 @@ For complete `.env` file setup and examples, see [Environment Variables Guide](e
 | ----------------------------------------- | ------------------------------------------------ | ------------------------------------ |
 | `--driver DRIVER`                         | Queue driver (redis/postgres/mysql/rabbitmq/sqs) | `redis`                              |
 | `--queues QUEUES`                         | Comma-separated queue names (priority order)     | `default`                            |
+| `--task-module MODULE`                   | Import a task module before consuming messages. Repeat for multiple modules. | `ASYNCTASQ_TASK_MODULES` |
 | `--concurrency N`                         | Max concurrent tasks                             | `10`                                 |
 | `--redis-url URL`                         | Redis connection URL                             | `redis://localhost:6379`             |
 | `--redis-password PASSWORD`               | Redis password                                   | `None`                               |

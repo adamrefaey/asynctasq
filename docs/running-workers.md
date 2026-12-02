@@ -22,6 +22,7 @@ Configure AsyncTasQ using a `.env` file (recommended) or environment variables:
 # .env file
 ASYNCTASQ_DRIVER=redis
 ASYNCTASQ_REDIS_URL=redis://localhost:6379
+ASYNCTASQ_TASK_MODULES=["myapp.tasks"]
 ```
 
 ```bash
@@ -54,6 +55,8 @@ uv run asynctasq worker \
 
 **Note:** For all driver-specific configuration options and CLI reference, see [CLI Reference](cli-reference.md#worker-command). The CLI supports inline configuration arguments for testing, but **production deployments should use `.env` files** for cleaner command signatures and better configuration management.
 
+List every module that defines the worker's tasks or imports task and ORM model definitions. You can also repeat `--task-module myapp.tasks` on the command line. A programmatic worker can import the modules directly or pass `Config(task_modules=("myapp.tasks",))` to `Worker(config=...)`.
+
 For complete CLI options and parameters, see [CLI Reference](cli-reference.md#worker-command).
 
 **Quick Start:**
@@ -65,14 +68,14 @@ For complete CLI options and parameters, see [CLI Reference](cli-reference.md#wo
 For custom worker implementations or embedding workers in applications:
 
 ```python
-import asyncio
 from asynctasq import Config, DriverFactory, RedisConfig, Worker
 
 async def main():
     # Create configuration
     config = Config(
         driver='redis',
-        redis=RedisConfig(url='redis://localhost:6379')
+        redis=RedisConfig(url='redis://localhost:6379'),
+        task_modules=('myapp.tasks',),
     )
 
     # Create driver and connect
@@ -84,7 +87,8 @@ async def main():
         worker = Worker(
             queue_driver=driver,
             queues=['high-priority', 'default', 'low-priority'],
-            concurrency=10
+            concurrency=10,
+            config=config,
         )
 
         # Start worker (blocks until SIGTERM/SIGINT)
@@ -218,15 +222,14 @@ WantedBy=multi-user.target
 
 **Automatic Retry:**
 
-Tasks that fail are automatically retried with configurable backoff strategies:
+Workers retry failed tasks with exponential backoff by default. Set `retry_strategy` in `task_defaults` to use a fixed delay.
 
 ```python
 from asynctasq import task
 
-@task(max_attempts=5, retry_delay=30, retry_strategy='exponential')
+@task(max_attempts=5, retry_delay=30)
 async def process_order(order_id: int):
-    # Task will retry up to 5 times with exponential backoff
-    # Retry delays: 30s, 60s, 120s, 240s, 480s
+    # Five total attempts with retry delays of 30s, 60s, 120s, and 240s.
     pass
 ```
 
@@ -236,7 +239,7 @@ After exceeding `max_attempts`, failed tasks move to a dead letter queue (Postgr
 
 **Crash Recovery (Visibility Timeout):**
 
-AsyncTasQ uses `visibility_timeout` to handle worker crashes. If a worker crashes mid-task, the task becomes visible again after the timeout (default: 3600s/1 hour). **⚠️ CRITICAL:** See [Configuration - Visibility Timeout Warning](configuration.md#visibility-timeout-warning) for complete details on proper configuration to prevent duplicate processing.
+PostgreSQL, MySQL, and SQS make in-flight jobs available again after their [visibility timeout](configuration.md#visibility-timeout-warning) expires. RabbitMQ requeues unacknowledged jobs when the consumer's channel or connection closes. Redis retains in-flight jobs in the processing list for [manual recovery](queue-drivers.md#redis-driver).
 
 **Task Timeout:**
 

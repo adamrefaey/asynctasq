@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from concurrent.futures import Executor
+
+    from asynctasq.tasks.types.sync_process_task import SyncProcessTask
 
 
 async def execute_in_thread(sync_callable: Callable[[], Any]) -> Any:
@@ -50,33 +53,19 @@ async def execute_in_thread(sync_callable: Callable[[], Any]) -> Any:
     return await loop.run_in_executor(None, sync_callable)
 
 
-def _sync_process_task_worker(serialized_task: bytes) -> Any:
-    """Worker function for executing SyncProcessTask in subprocess.
-
-    This function is defined at module level so it can be pickled by multiprocessing.
-    It deserializes the task and executes it in the subprocess.
-
-    Parameters
-    ----------
-    serialized_task : bytes
-        The serialized task data
-
-    Returns
-    -------
-    Any
-        The result from the task's execute() method
-    """
-    import asyncio
-
+def _sync_process_task_worker(
+    serialized_task: bytes, task_class: type[SyncProcessTask], task_modules: tuple[str, ...]
+) -> Any:
+    """Execute a task with the application imports selected by the parent."""
     from asynctasq.tasks.services.serializer import TaskSerializer
 
-    # Deserialize the task using asyncio.run since deserialize is async
-    serializer = TaskSerializer()
-    task = asyncio.run(serializer.deserialize(serialized_task))
+    for module in task_modules:
+        import_module(module)
+    task = asyncio.run(TaskSerializer._for_local_process().deserialize(serialized_task))
+    if not isinstance(task, task_class):
+        raise TypeError("Process task data does not match the class selected by the parent")
 
-    # Execute the task's execute() method (which is synchronous for SyncProcessTask)
-    # Type ignore because we know this is a SyncProcessTask at runtime
-    return task.execute()  # type: ignore[attr-defined]
+    return task.execute()
 
 
 async def execute_in_process_sync(sync_callable: Callable[[], Any]) -> Any:

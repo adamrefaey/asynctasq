@@ -1,13 +1,18 @@
 from base64 import b64decode, b64encode
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
-from typing import Any, cast
+import re
+from typing import Any, ClassVar, cast
+from urllib.parse import urlsplit
 
 from aioboto3 import Session
 from types_aiobotocore_sqs import SQSClient
 from types_aiobotocore_sqs.literals import QueueAttributeFilterType
 
+from ._receipts import DeliveryReceipts
 from .base_driver import BaseDriver
+
+_QUEUE_NAME = re.compile(r"[a-zA-Z0-9_-]+(?:\.fifo)?", re.ASCII)
 
 
 @dataclass
@@ -28,7 +33,7 @@ class SQSDriver(BaseDriver):
     - For longer delays: Use EventBridge Scheduler or Step Functions
 
     Receipt Handle Abstraction:
-    - SQS receipt handles stored in _receipt_handles dict (keyed by task_data)
+    - SQS receipt handles stored in _receipt_handles dict by delivery identity
     - Maintains BaseDriver protocol: dequeue() returns bytes, not receipt handle
     - ack/nack retrieve handle from cache using task_data as key
     - Handles cleaned up after ack/nack or on disconnect
@@ -43,16 +48,20 @@ class SQSDriver(BaseDriver):
     - Async-safe: Compatible with asyncio.gather()
     """
 
+    max_delay_seconds: ClassVar[int | None] = 900
+
     region_name: str = "us-east-1"
-    aws_access_key_id: str | None = None
-    aws_secret_access_key: str | None = None
-    endpoint_url: str | None = None  # For LocalStack or custom endpoints
-    queue_url_prefix: str | None = None
+    aws_access_key_id: str | None = field(default=None, repr=False)
+    aws_secret_access_key: str | None = field(default=None, repr=False)
+    endpoint_url: str | None = field(default=None, repr=False)
+    queue_url_prefix: str | None = field(default=None, repr=False)
     session: Session | None = field(default=None, init=False, repr=False)
     client: SQSClient | None = field(default=None, init=False, repr=False)
     _exit_stack: AsyncExitStack | None = field(default=None, init=False, repr=False)
     _queue_urls: dict[str, str] = field(default_factory=dict, init=False, repr=False)
-    _receipt_handles: dict[bytes, str] = field(default_factory=dict, init=False, repr=False)
+    _receipt_handles: DeliveryReceipts[str] = field(
+        default_factory=DeliveryReceipts, init=False, repr=False
+    )
 
     async def connect(self) -> None:
         """Establish connection to AWS SQS.
@@ -66,6 +75,25 @@ class SQSDriver(BaseDriver):
 
         if self.client is not None:
             return
+
+        for url in (self.endpoint_url, self.queue_url_prefix):
+            if url is None:
+                continue
+            try:
+                parsed = urlsplit(url)
+                if parsed.username is not None or parsed.query or parsed.fragment:
+                    raise ValueError
+                if parsed.hostname and (
+                    parsed.scheme == "https"
+                    or (
+                        parsed.scheme == "http"
+                        and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                    )
+                ):
+                    continue
+            except ValueError:
+                pass
+            raise ValueError("SQS endpoints require HTTPS or an HTTP loopback address")
 
         self.session = Session(
             aws_access_key_id=self.aws_access_key_id,
@@ -138,9 +166,10 @@ class SQSDriver(BaseDriver):
             await self.connect()
             assert self.client is not None
 
-        if delay_seconds > 900:
+        if (max_delay := self.max_delay_seconds) is not None and delay_seconds > max_delay:
             raise ValueError(
-                f"SQS delay_seconds cannot exceed 900 (15 minutes), got {delay_seconds}. "
+                f"SQS delay_seconds cannot exceed {max_delay} (15 minutes), "
+                f"got {delay_seconds}. "
                 f"For longer delays, use EventBridge Scheduler or Step Functions."
             )
 
@@ -167,7 +196,7 @@ class SQSDriver(BaseDriver):
         """Retrieve task from queue.
 
         Returns task_data only (BaseDriver protocol). SQS receipt handle stored
-        internally in _receipt_handles[task_data] for later ack/nack.
+        internally in _receipt_handles for later ack/nack.
 
         Args:
             queue_name: Queue name
@@ -202,15 +231,23 @@ class SQSDriver(BaseDriver):
         receipt_handle = message.get("ReceiptHandle")
         message_attrs = message.get("MessageAttributes", {})
 
-        if body is None or receipt_handle is None:
+        if receipt_handle is None:
+            return None
+        try:
+            task_data = b64decode(body, validate=True) if body else b""
+        except ValueError:
+            task_data = b""
+        if not task_data:
+            await self.client.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt_handle)
             return None
 
         # Extract per-task visibility_timeout from message attributes
         visibility_timeout = 3600  # Default
-        if "visibility_timeout" in message_attrs:
-            vis_timeout_attr = message_attrs["visibility_timeout"]
-            if "StringValue" in vis_timeout_attr:
-                visibility_timeout = int(vis_timeout_attr["StringValue"])
+        value = message_attrs.get("visibility_timeout", {}).get("StringValue", "")
+        if 0 < len(value) <= 5 and value.isascii() and value.isdecimal():
+            requested = int(value)
+            if 0 < requested <= 43200:
+                visibility_timeout = requested
 
         # Change message visibility using per-task timeout
         await self.client.change_message_visibility(
@@ -219,14 +256,10 @@ class SQSDriver(BaseDriver):
             VisibilityTimeout=visibility_timeout,
         )
 
-        task_data = b64decode(body)
-
         # Store receipt handle keyed by task_data for later ack/nack
         # This maintains protocol compatibility (returning only bytes)
         # while preserving SQS-specific receipt handle for operations
-        self._receipt_handles[task_data] = receipt_handle
-
-        return task_data
+        return self._receipt_handles.add(queue_name, task_data, receipt_handle)
 
     async def ack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Acknowledge successful task processing.
@@ -247,7 +280,7 @@ class SQSDriver(BaseDriver):
             assert self.client is not None
 
         # Retrieve actual SQS receipt handle from cache
-        sqs_receipt_handle = self._receipt_handles.get(receipt_handle)
+        sqs_receipt_handle = self._receipt_handles.get(queue_name, receipt_handle)
 
         if sqs_receipt_handle is None:
             # Receipt handle not found - message may have been already ack'd or timed out
@@ -258,7 +291,7 @@ class SQSDriver(BaseDriver):
         await self.client.delete_message(QueueUrl=queue_url, ReceiptHandle=sqs_receipt_handle)
 
         # Clean up receipt handle from cache
-        self._receipt_handles.pop(receipt_handle, None)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def nack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Reject task and make immediately available for reprocessing.
@@ -279,7 +312,7 @@ class SQSDriver(BaseDriver):
             assert self.client is not None
 
         # Retrieve actual SQS receipt handle from cache
-        sqs_receipt_handle = self._receipt_handles.get(receipt_handle)
+        sqs_receipt_handle = self._receipt_handles.get(queue_name, receipt_handle)
 
         if sqs_receipt_handle is None:
             # Receipt handle not found - message may have been already processed or timed out
@@ -294,7 +327,7 @@ class SQSDriver(BaseDriver):
         )
 
         # Clean up receipt handle from cache (it will get new handle on next receive)
-        self._receipt_handles.pop(receipt_handle, None)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def mark_failed(self, queue_name: str, receipt_handle: bytes) -> None:
         """Mark task as permanently failed (delete from queue).
@@ -317,7 +350,7 @@ class SQSDriver(BaseDriver):
             assert self.client is not None
 
         # Retrieve actual SQS receipt handle from cache
-        sqs_receipt_handle = self._receipt_handles.get(receipt_handle)
+        sqs_receipt_handle = self._receipt_handles.get(queue_name, receipt_handle)
 
         if sqs_receipt_handle is None:
             # Receipt handle not found - message may have been already processed or timed out
@@ -328,7 +361,7 @@ class SQSDriver(BaseDriver):
         await self.client.delete_message(QueueUrl=queue_url, ReceiptHandle=sqs_receipt_handle)
 
         # Clean up receipt handle from cache
-        self._receipt_handles.pop(receipt_handle, None)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def get_queue_size(
         self,
@@ -435,6 +468,8 @@ class SQSDriver(BaseDriver):
             QueueDoesNotExist: If queue doesn't exist
         """
 
+        if len(queue_name) > 80 or not _QUEUE_NAME.fullmatch(queue_name):
+            raise ValueError("Invalid SQS queue name")
         if queue_name in self._queue_urls:
             return self._queue_urls[queue_name]
 

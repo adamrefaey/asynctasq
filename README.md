@@ -35,16 +35,24 @@ cp .env.example .env  # Edit with your settings
 **Define and dispatch tasks:**
 
 ```python
-from asynctasq import init, run, task
-
-init()  # Loads from .env
+# app_tasks.py
+from asynctasq import task
 
 @task
 async def send_email(to: str, subject: str):
     print(f"Sending to {to}: {subject}")
     return f"Email sent to {to}"
 
-# Dispatch tasks
+```
+
+```python
+# producer.py
+from asynctasq import init, run
+from app_tasks import send_email
+
+init()
+
+
 async def main():
     task_id = await send_email(to="user@example.com", subject="Welcome!").dispatch()
     print(f"Task dispatched: {task_id}")
@@ -56,7 +64,7 @@ if __name__ == "__main__":
 **Run workers:**
 
 ```bash
-uv run asynctasq worker --queues default
+uv run asynctasq worker --task-module app_tasks --queues default
 ```
 
 See the [full Quick Start guide](docs/examples/function-based-tasks.md) for complete examples with Redis setup, class-based tasks, and configuration chaining.

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock
 
 from pytest import main, mark
 
+from asynctasq.tasks.services.serializer import TaskSerializer
 from asynctasq.tasks.services.task_info_converter import TaskInfoConverter
 
 
@@ -23,8 +24,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_convert_nested_format(self) -> None:
         # Arrange
-        serializer = AsyncMock()
-        serializer.deserialize.return_value = {
+        task_dict = {
             "class": "asynctasq.tasks.SampleTask",
             "params": {"x": 42, "y": "test"},
             "metadata": {
@@ -37,10 +37,10 @@ class TestTaskInfoConverter:
             },
         }
 
-        converter = TaskInfoConverter(serializer)
+        converter = TaskInfoConverter()
 
         # Act
-        result = await converter.convert(b"raw_bytes", "default", "pending")
+        result = converter.convert(task_dict, "default", "pending")
 
         # Assert
         assert result.id == "task-123"
@@ -54,8 +54,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_convert_flat_format(self) -> None:
         # Arrange
-        serializer = AsyncMock()
-        serializer.deserialize.return_value = {
+        task_dict = {
             "task_id": "flat-task-456",
             "task_name": "ProcessData",
             "queue": "priority",
@@ -65,10 +64,10 @@ class TestTaskInfoConverter:
             "max_attempts": 5,
         }
 
-        converter = TaskInfoConverter(serializer)
+        converter = TaskInfoConverter()
 
         # Act
-        result = await converter.convert(b"raw_bytes", None, None)
+        result = converter.convert(task_dict, None, None)
 
         # Assert
         assert result.id == "flat-task-456"
@@ -84,10 +83,10 @@ class TestTaskInfoConverter:
         serializer = AsyncMock()
         serializer.deserialize.side_effect = Exception("Invalid bytes")
 
-        converter = TaskInfoConverter(serializer)
-
         # Act
-        result = await converter.convert(b"corrupt_bytes", "error-queue", "failed")
+        result = await TaskSerializer(serializer).to_task_info(
+            b"corrupt_bytes", "error-queue", "failed"
+        )
 
         # Assert (returns minimal TaskInfo on error)
         assert result.id == "unknown"
@@ -99,8 +98,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_convert_with_optional_datetime_fields(self) -> None:
         # Arrange
-        serializer = AsyncMock()
-        serializer.deserialize.return_value = {
+        task_dict = {
             "task_id": "task-789",
             "task_name": "AsyncTask",
             "queue": "async",
@@ -111,10 +109,10 @@ class TestTaskInfoConverter:
             "duration_ms": 60000,
         }
 
-        converter = TaskInfoConverter(serializer)
+        converter = TaskInfoConverter()
 
         # Act
-        result = await converter.convert(b"raw_bytes", "async", "completed")
+        result = converter.convert(task_dict, "async", "completed")
 
         # Assert
         assert result.started_at is not None
@@ -124,7 +122,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_string(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
 
         # Act
         result = converter._parse_datetime("2025-12-12T12:00:00+00:00")
@@ -139,7 +137,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_timestamp_int(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
         timestamp = 1702368000  # 2023-12-12 08:00:00 UTC
 
         # Act
@@ -153,7 +151,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_timestamp_float(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
         timestamp = 1702368000.5
 
         # Act
@@ -166,7 +164,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_datetime_object(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
         dt = datetime(2025, 12, 12, 10, 0, 0, tzinfo=UTC)
 
         # Act
@@ -178,7 +176,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_none(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
 
         # Act
         result = converter._parse_datetime(None)
@@ -189,7 +187,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_invalid_string(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
 
         # Act
         result = converter._parse_datetime("invalid-date")
@@ -200,7 +198,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_invalid_timestamp(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
         invalid_timestamp = 999999999999999  # Out of range
 
         # Act
@@ -212,7 +210,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_parse_datetime_from_unsupported_type(self) -> None:
         # Arrange
-        converter = TaskInfoConverter(AsyncMock())
+        converter = TaskInfoConverter()
 
         # Act
         result = converter._parse_datetime({"date": "2025-12-12"})  # type: ignore[arg-type]
@@ -223,8 +221,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_convert_with_all_optional_fields(self) -> None:
         # Arrange
-        serializer = AsyncMock()
-        serializer.deserialize.return_value = {
+        task_dict = {
             "task_id": "full-task",
             "task_name": "FullTask",
             "queue": "full",
@@ -246,10 +243,10 @@ class TestTaskInfoConverter:
             "tags": ["urgent", "production"],
         }
 
-        converter = TaskInfoConverter(serializer)
+        converter = TaskInfoConverter()
 
         # Act
-        result = await converter.convert(b"raw_bytes", "full", "completed")
+        result = converter.convert(task_dict, "full", "completed")
 
         # Assert
         assert result.worker_id == "worker-1"
@@ -263,8 +260,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_convert_uses_queue_name_fallback(self) -> None:
         # Arrange
-        serializer = AsyncMock()
-        serializer.deserialize.return_value = {
+        task_dict = {
             "task_id": "no-queue-task",
             "task_name": "NoQueueTask",
             # No queue field in dict
@@ -272,10 +268,10 @@ class TestTaskInfoConverter:
             "enqueued_at": "2025-12-12T10:00:00+00:00",
         }
 
-        converter = TaskInfoConverter(serializer)
+        converter = TaskInfoConverter()
 
         # Act
-        result = await converter.convert(b"raw_bytes", "fallback-queue", "pending")
+        result = converter.convert(task_dict, "fallback-queue", "pending")
 
         # Assert
         assert result.queue == "fallback-queue"
@@ -283,8 +279,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_convert_nested_format_class_name_extraction(self) -> None:
         # Arrange
-        serializer = AsyncMock()
-        serializer.deserialize.return_value = {
+        task_dict = {
             "class": "my_module.tasks.ComplexTask",  # Full module path
             "params": {},
             "metadata": {
@@ -294,10 +289,10 @@ class TestTaskInfoConverter:
             },
         }
 
-        converter = TaskInfoConverter(serializer)
+        converter = TaskInfoConverter()
 
         # Act
-        result = await converter.convert(b"raw_bytes", "default", "pending")
+        result = converter.convert(task_dict, "default", "pending")
 
         # Assert (extracts last part of class path)
         assert result.name == "ComplexTask"
@@ -305,8 +300,7 @@ class TestTaskInfoConverter:
     @mark.asyncio
     async def test_convert_nested_format_without_dot_in_class(self) -> None:
         # Arrange
-        serializer = AsyncMock()
-        serializer.deserialize.return_value = {
+        task_dict = {
             "class": "SimpleTask",  # No module path
             "params": {},
             "metadata": {
@@ -316,10 +310,10 @@ class TestTaskInfoConverter:
             },
         }
 
-        converter = TaskInfoConverter(serializer)
+        converter = TaskInfoConverter()
 
         # Act
-        result = await converter.convert(b"raw_bytes", "default", "pending")
+        result = converter.convert(task_dict, "default", "pending")
 
         # Assert
         assert result.name == "SimpleTask"

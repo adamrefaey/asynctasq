@@ -13,6 +13,7 @@ from pytest import main, mark
 
 from asynctasq.core.models import TaskInfo
 from asynctasq.tasks.services.repository import TaskRepository
+from asynctasq.tasks.services.serializer import TaskSerializer
 
 
 @mark.unit
@@ -153,10 +154,7 @@ class TestTaskRepository:
         )
 
         serializer = AsyncMock()
-        serializer.serializer.deserialize.side_effect = [
-            {"metadata": {"task_id": "other-task"}},
-            {"metadata": {"task_id": "target-123"}},
-        ]
+        serializer.get_task_id.side_effect = ["other-task", "target-123"]
 
         repo = TaskRepository(driver, serializer, scan_limit=1000)
 
@@ -183,6 +181,27 @@ class TestTaskRepository:
         assert result is None
 
     @mark.asyncio
+    async def test_lookup_reads_backlog_in_pages(self) -> None:
+        driver = AsyncMock()
+        driver.get_task_by_id.return_value = None
+        driver.get_tasks.side_effect = [
+            ([(b"other", "queue", "pending")] * 50, 51),
+            ([(b"match", "queue", "running")], 51),
+        ]
+        serializer = AsyncMock()
+        serializer.get_task_id.side_effect = lambda data, queue: data.decode()
+        repository = TaskRepository(driver, serializer, scan_limit=51)
+
+        assert await repository.get_task_by_id("match") == (b"match", "queue", "running")
+        assert [
+            (entry.kwargs["limit"], entry.kwargs["offset"])
+            for entry in driver.get_tasks.await_args_list
+        ] == [
+            (50, 0),
+            (1, 50),
+        ]
+
+    @mark.asyncio
     async def test_find_task_with_metadata_scan_skips_deserialization_errors(self) -> None:
         # Arrange
         driver = AsyncMock()
@@ -196,10 +215,7 @@ class TestTaskRepository:
         )
 
         serializer = AsyncMock()
-        serializer.serializer.deserialize.side_effect = [
-            Exception("Corrupt data"),  # First task fails
-            {"metadata": {"task_id": "found-123"}},  # Second succeeds
-        ]
+        serializer.get_task_id.side_effect = [None, "found-123"]
 
         repo = TaskRepository(driver, serializer)
 
@@ -210,40 +226,13 @@ class TestTaskRepository:
         assert result == (b"valid_task", "queue2", "running")
 
     @mark.asyncio
-    async def test_extract_task_id_from_nested_format(self) -> None:
-        # Arrange
-        repo = TaskRepository(AsyncMock(), AsyncMock())
-        task_dict = {"metadata": {"task_id": "nested-123"}}
-
-        # Act
-        result = repo._extract_task_id(task_dict)
-
-        # Assert
-        assert result == "nested-123"
-
-    @mark.asyncio
-    async def test_extract_task_id_from_flat_format(self) -> None:
-        # Arrange
-        repo = TaskRepository(AsyncMock(), AsyncMock())
-        task_dict = {"task_id": "flat-456"}
-
-        # Act
-        result = repo._extract_task_id(task_dict)
-
-        # Assert
-        assert result == "flat-456"
-
-    @mark.asyncio
-    async def test_extract_task_id_from_flat_format_with_id_field(self) -> None:
-        # Arrange
-        repo = TaskRepository(AsyncMock(), AsyncMock())
-        task_dict = {"id": "alt-789"}
-
-        # Act
-        result = repo._extract_task_id(task_dict)
-
-        # Assert
-        assert result == "alt-789"
+    @mark.parametrize(
+        "payload", [{"metadata": {"task_id": "known"}}, {"task_id": "known"}, {"id": "known"}]
+    )
+    async def test_get_task_id_from_message(self, payload: dict) -> None:
+        serializer = TaskSerializer()
+        raw = serializer.serializer.serialize(payload)
+        assert await serializer.get_task_id(raw, "default") == "known"
 
     @mark.asyncio
     async def test_get_task_by_id_returns_task(self) -> None:
@@ -342,7 +331,7 @@ class TestTaskRepository:
         driver.delete_raw_task.return_value = True
 
         serializer = AsyncMock()
-        serializer.serializer.deserialize.return_value = {"metadata": {"task_id": "task-123"}}
+        serializer.get_task_id.return_value = "task-123"
 
         repo = TaskRepository(driver, serializer)
 

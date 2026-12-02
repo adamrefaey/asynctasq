@@ -5,11 +5,13 @@
 **Prerequisites:**
 - AsyncTasQ installed: `uv add asynctasq` or `pip install asynctasq`
 - A queue driver configured (Redis, PostgreSQL, MySQL, SQS, or RabbitMQ)
-- Workers running to execute tasks (see [Running Workers](#running-workers))
+- Workers configured to load your task modules. [Running Workers](../running-workers.md)
 
 This guide covers **all capabilities** of function-based tasks in AsyncTasQ. Everything you need is documented here - no need to visit other docs.
 
 Function-based tasks allow you to convert any Python function (async or sync) into a background task by simply adding the `@task` decorator. Tasks are automatically serialized, queued, and executed by workers. They provide a simpler, more concise syntax than class-based tasks and are ideal for straightforward task logic.
+
+Place task definitions in an importable module shared by producers and workers. For an example that defines tasks and a `main()` function in the same file, import `main` from a separate producer script so the queued functions keep their importable module name.
 
 For conceptual information about task types and execution modes, see [Task Definitions - Task Types and Execution Modes](../task-definitions.md#task-types-and-execution-modes).
 

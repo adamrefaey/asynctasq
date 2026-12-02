@@ -96,7 +96,7 @@ class TestSyncProcessTaskWorker:
         """Test successful execution of sync process task worker."""
         # Mock the serializer
         mock_serializer = MagicMock()
-        mock_serializer_class.return_value = mock_serializer
+        mock_serializer_class._for_local_process.return_value = mock_serializer
 
         # Mock the task
         mock_task = MagicMock()
@@ -105,10 +105,10 @@ class TestSyncProcessTaskWorker:
 
         # Mock asyncio.run
         with patch("asyncio.run", return_value=mock_task) as mock_asyncio_run:
-            result = _sync_process_task_worker(b"serialized_task")
+            result = _sync_process_task_worker(b"serialized_task", type(mock_task), ())
 
             assert result == "task_result"
-            mock_serializer_class.assert_called_once()
+            mock_serializer_class._for_local_process.assert_called_once()
             mock_asyncio_run.assert_called_once_with(
                 mock_serializer.deserialize(b"serialized_task")
             )
@@ -119,7 +119,7 @@ class TestSyncProcessTaskWorker:
         """Test sync process task worker when task execution raises exception."""
         # Mock the serializer
         mock_serializer = MagicMock()
-        mock_serializer_class.return_value = mock_serializer
+        mock_serializer_class._for_local_process.return_value = mock_serializer
 
         # Mock the task
         mock_task = MagicMock()
@@ -129,9 +129,9 @@ class TestSyncProcessTaskWorker:
         # Mock asyncio.run
         with patch("asyncio.run", return_value=mock_task) as mock_asyncio_run:
             with pytest.raises(RuntimeError, match="Task failed"):
-                _sync_process_task_worker(b"serialized_task")
+                _sync_process_task_worker(b"serialized_task", type(mock_task), ())
 
-            mock_serializer_class.assert_called_once()
+            mock_serializer_class._for_local_process.assert_called_once()
             mock_asyncio_run.assert_called_once_with(
                 mock_serializer.deserialize(b"serialized_task")
             )

@@ -1,59 +1,24 @@
-"""High-performance msgspec serializer.
+"""MessagePack serialization with extension types and batched ORM lookups.
 
-This module provides a msgspec-based serializer optimized for maximum performance.
-
-Key Optimizations (based on msgspec best practices):
-1. Reusable Encoder/Decoder instances - avoids allocation overhead per call
-2. encode_into with reusable buffer - minimizes memory allocations
-3. MessagePack Extension Types - compact binary encoding with type codes
-4. Single-walk encoding via enc_hook - no pre-processing overhead
-5. ext_hook for binary-efficient decoding - direct type restoration
-6. Pre-cached async markers - O(1) lookup for ORM type detection
-7. Fast-path async detection - skip async overhead when no ORM models present
-8. Parallel ORM fetches with asyncio.gather - concurrent database access
-
-Type Round-trip Strategy:
-We use MessagePack Extension Types (Ext) for built-in Python types. During
-encoding, enc_hook converts datetime/UUID/Decimal/set/frozenset to Ext objects
-with type codes. During decoding, ext_hook restores the original types directly
-from the binary data. This eliminates dict marker overhead and enables single-walk
-encoding.
-
-Extension Type Codes (0-127 available):
-- 1: datetime (ISO string bytes)
-- 2: date (ISO string bytes)
-- 3: UUID (16 bytes binary)
-- 4: Decimal (string bytes)
-- 5: set (nested msgpack array)
-- 6: frozenset (nested msgpack array)
-- 10+: Reserved for ORM hooks (use dict markers for routing)
-
-Types handled:
-- Primitives: int, float, str, bytes, bool, None (native msgpack)
-- Collections: list, dict, tuple (native msgpack)
-- datetime, date -> Ext type with ISO bytes
-- UUID -> Ext type with 16-byte binary
-- Decimal -> Ext type with string bytes
-- set, frozenset -> Ext type with nested msgpack
-- ORM models -> via hook system with dict markers (SQLAlchemy, Django, Tortoise)
-
-References:
-- https://jcristharif.com/msgspec/perf-tips.html
-- https://jcristharif.com/msgspec/extending.html
+Encoding prepares Python types that MessagePack cannot preserve by default.
+Decoding restores extensions directly and defers registered type hooks until
+the worker has validated the task envelope.
 """
 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
+from msgspec import DecodeError
 from msgspec import msgpack as msgspec_msgpack
 from msgspec.msgpack import Ext
 
-from .base_serializer import BaseSerializer
+from .base_serializer import BaseSerializer, InvalidTaskPayload
 from .hooks import AsyncTypeHook, HookRegistry, create_default_registry, register_orm_hooks
 
 if TYPE_CHECKING:
@@ -69,12 +34,18 @@ _EXT_DECIMAL: Final[int] = 4
 _EXT_SET: Final[int] = 5
 _EXT_FROZENSET: Final[int] = 6
 
-# Default buffer size for encode_into (64 bytes handles small messages without realloc)
-_DEFAULT_BUFFER_SIZE: Final[int] = 64
+_MAX_NESTED_EXTENSIONS: Final[int] = 64
+_MAX_ASYNC_REFERENCES: Final[int] = 1024
 
 
 # Type tuple for fast isinstance checks (single C-level check vs multiple)
 _PRIMITIVES: Final[tuple[type, ...]] = (bool, int, float, str, bytes)
+_CONTAINERS: Final[tuple[type, ...]] = (dict, list, tuple)
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingReference:
+    index: int
 
 
 def _encode_types(obj: Any, enc_hook: Any) -> Any:
@@ -141,35 +112,25 @@ def _encode_types(obj: Any, enc_hook: Any) -> Any:
 
     # dict -> recursively process values, only create new dict if changes
     if isinstance(obj, dict):
-        new_dict: dict[Any, Any] | None = None
+        result = obj
         for key, value in obj.items():
             new_value = _encode_types(value, enc_hook)
             if new_value is not value:
-                if new_dict is None:
-                    # First change detected - copy all prior items
-                    new_dict = {}
-                    for k, v in obj.items():
-                        if k == key:
-                            break
-                        new_dict[k] = v
-                new_dict[key] = new_value
-            elif new_dict is not None:
-                new_dict[key] = new_value
-        return new_dict if new_dict is not None else obj
+                if result is obj:
+                    result = dict.copy(obj)
+                result[key] = new_value
+        return result
 
     # list -> recursively process items, only create new list if changes
     if isinstance(obj, list):
-        new_list: list[Any] | None = None
+        result = obj
         for i, item in enumerate(obj):
             new_item = _encode_types(item, enc_hook)
             if new_item is not item:
-                if new_list is None:
-                    # First change detected - copy all prior items
-                    new_list = obj[:i]
-                new_list.append(new_item)
-            elif new_list is not None:
-                new_list.append(new_item)
-        return new_list if new_list is not None else obj
+                if result is obj:
+                    result = list.copy(obj)
+                result[i] = new_item
+        return result
 
     # tuple -> convert to list for msgpack, process items
     if isinstance(obj, tuple):
@@ -204,14 +165,14 @@ def _create_enc_hook(registry: HookRegistry) -> Any:
     return enc_hook
 
 
-def _create_ext_hook(registry: HookRegistry) -> Any:
+def _create_ext_hook() -> Any:
     """Create an extension hook for decoding Ext types back to Python objects.
 
     This hook is called by msgspec for MessagePack extension types.
     It restores datetime/UUID/Decimal/set/frozenset from binary Ext data.
     """
 
-    def ext_hook(code: int, data: memoryview) -> Any:
+    def ext_hook(code: int, data: memoryview, depth: int = 0) -> Any:
         if code == _EXT_DATETIME:
             return datetime.fromisoformat(bytes(data).decode("utf-8"))
 
@@ -224,14 +185,15 @@ def _create_ext_hook(registry: HookRegistry) -> Any:
         if code == _EXT_DECIMAL:
             return Decimal(bytes(data).decode("utf-8"))
 
-        if code == _EXT_SET:
-            # Decode nested msgpack array, recursively handling Ext types
-            items = msgspec_msgpack.decode(bytes(data), ext_hook=ext_hook)
-            return set(items)
+        if code in (_EXT_SET, _EXT_FROZENSET):
+            if depth >= _MAX_NESTED_EXTENSIONS:
+                raise InvalidTaskPayload("Too many nested MessagePack extensions")
 
-        if code == _EXT_FROZENSET:
-            items = msgspec_msgpack.decode(bytes(data), ext_hook=ext_hook)
-            return frozenset(items)
+            def decode_nested(nested_code: int, nested_data: memoryview) -> Any:
+                return ext_hook(nested_code, nested_data, depth + 1)
+
+            items = msgspec_msgpack.decode(data, type=list, ext_hook=decode_nested)
+            return set(items) if code == _EXT_SET else frozenset(items)
 
         raise NotImplementedError(f"Extension type code {code} is not supported")
 
@@ -246,10 +208,8 @@ class MsgspecSerializer(BaseSerializer):
 
     Performance optimizations:
     - Reusable Encoder/Decoder instances (avoids allocation overhead)
-    - encode_into with reusable buffer (minimizes memory allocations)
     - MessagePack Extension Types (compact binary encoding, single-walk)
     - ext_hook for binary-efficient decoding (direct type restoration)
-    - Pre-cached async markers (O(1) lookup for ORM detection)
     - Fast-path async detection (skip overhead when no ORM models)
     - Parallel ORM fetches with asyncio.gather
 
@@ -285,17 +245,11 @@ class MsgspecSerializer(BaseSerializer):
         "_encoder",
         "_decoder",
         "_enc_hook",
-        "_ext_hook",
-        "_buffer",
-        "_async_markers",
     )
 
     _encoder: MsgspecEncoder
     _decoder: MsgspecDecoder
     _enc_hook: Any
-    _ext_hook: Any
-    _buffer: bytearray
-    _async_markers: frozenset[str]
 
     def __init__(self, registry: HookRegistry | None = None) -> None:
         """Initialize serializer with optional custom registry.
@@ -312,17 +266,7 @@ class MsgspecSerializer(BaseSerializer):
         # Create encoder with enc_hook for ORM models
         self._encoder = msgspec_msgpack.Encoder(enc_hook=self._enc_hook)
 
-        # Create ext_hook for decoding Extension Types back to Python objects
-        self._ext_hook = _create_ext_hook(self._registry)
-
-        # Create decoder with ext_hook for binary-efficient type restoration
-        self._decoder = msgspec_msgpack.Decoder(ext_hook=self._ext_hook)
-
-        # Reusable buffer for encode_into (reduces memory allocations)
-        self._buffer = bytearray(_DEFAULT_BUFFER_SIZE)
-
-        # Pre-cache async type markers from registry for fast O(1) lookups
-        self._async_markers = frozenset(hook.type_key for hook in self._registry.get_async_hooks())
+        self._decoder = msgspec_msgpack.Decoder(ext_hook=_create_ext_hook())
 
     def _create_full_registry(self) -> HookRegistry:
         """Create a registry with all built-in hooks including ORM support."""
@@ -347,46 +291,6 @@ class MsgspecSerializer(BaseSerializer):
         """Alias for registry property for API consistency."""
         return self._registry
 
-    def register_hook(self, hook: Any) -> None:
-        """Register a custom type hook.
-
-        After registration, recreates encoder/decoder with updated hooks and updates async markers.
-
-        Args:
-            hook: TypeHook instance to register
-        """
-        self._registry.register(hook)
-        # Recreate enc_hook and encoder with updated registry
-        self._enc_hook = _create_enc_hook(self._registry)
-        self._encoder = msgspec_msgpack.Encoder(enc_hook=self._enc_hook)
-        # Recreate ext_hook and decoder (ext_hook closure captures registry state)
-        self._ext_hook = _create_ext_hook(self._registry)
-        self._decoder = msgspec_msgpack.Decoder(ext_hook=self._ext_hook)
-        # Update async markers cache
-        self._async_markers = frozenset(h.type_key for h in self._registry.get_async_hooks())
-
-    def unregister_hook(self, type_key: str) -> Any:
-        """Unregister a hook by its type_key.
-
-        After unregistration, recreates encoder/decoder with updated hooks and updates async markers.
-
-        Args:
-            type_key: The type_key of the hook to remove
-
-        Returns:
-            The removed hook, or None if not found
-        """
-        result = self._registry.unregister(type_key)
-        # Recreate enc_hook and encoder with updated registry
-        self._enc_hook = _create_enc_hook(self._registry)
-        self._encoder = msgspec_msgpack.Encoder(enc_hook=self._enc_hook)
-        # Recreate ext_hook and decoder
-        self._ext_hook = _create_ext_hook(self._registry)
-        self._decoder = msgspec_msgpack.Decoder(ext_hook=self._ext_hook)
-        # Update async markers cache
-        self._async_markers = frozenset(h.type_key for h in self._registry.get_async_hooks())
-        return result
-
     def serialize(self, obj: dict[str, Any]) -> bytes:
         """Serialize task data dict to msgpack bytes.
 
@@ -402,7 +306,6 @@ class MsgspecSerializer(BaseSerializer):
 
         Performance optimizations:
         - _encode_types creates new containers only when needed
-        - encode_into with reusable buffer minimizes allocations
 
         Args:
             obj: Task data dictionary to serialize
@@ -412,9 +315,7 @@ class MsgspecSerializer(BaseSerializer):
         """
         # Pre-process to convert special types to Ext objects
         processed = _encode_types(obj, self._enc_hook)
-        # encode_into with reusable buffer
-        self._encoder.encode_into(processed, self._buffer)
-        return bytes(self._buffer)
+        return self._encoder.encode(processed)
 
     async def deserialize(self, data: bytes) -> dict[str, Any]:
         """Deserialize msgpack bytes back to task data dict.
@@ -431,10 +332,7 @@ class MsgspecSerializer(BaseSerializer):
         Returns:
             Task data dictionary with all types restored
         """
-        # Decode msgpack - ext_hook restores datetime/UUID/Decimal/set/frozenset
-        result = cast(dict[str, Any], self._decoder.decode(data))
-
-        # Process ORM dict markers via registry hooks
+        result = self.decode_data(data)
         result = self._decode_sync_types(result)
 
         # Only do async processing if ORM models might be present
@@ -442,6 +340,39 @@ class MsgspecSerializer(BaseSerializer):
             result["params"] = await self._decode_async_types(result["params"])
 
         return result
+
+    def decode_data(self, data: bytes | memoryview) -> dict[str, Any]:
+        """Decode MessagePack data without invoking registered hooks."""
+        try:
+            result = self._decoder.decode(data)
+        except (
+            DecodeError,
+            ValueError,
+            TypeError,
+            ArithmeticError,
+            RecursionError,
+            NotImplementedError,
+        ) as exc:
+            raise InvalidTaskPayload("Invalid MessagePack task data") from exc
+        if not isinstance(result, dict):
+            raise InvalidTaskPayload("Task data must be a mapping")
+        return cast(dict[str, Any], result)
+
+    async def restore_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Restore values in the parameter mapping after the task envelope is validated."""
+        try:
+            restored = params.copy()
+            needs_async = False
+            for key, value in params.items():
+                if isinstance(value, _CONTAINERS):
+                    decoded = self._decode_sync_types(value)
+                    restored[key] = decoded
+                    needs_async = needs_async or self._needs_async_processing(decoded)
+            if needs_async:
+                return await self._decode_async_types(restored, decode_root=False)
+            return restored
+        except RecursionError as exc:
+            raise InvalidTaskPayload("Task parameters are nested too deeply") from exc
 
     def _decode_sync_types(self, obj: Any) -> Any:
         """Process registry hooks for custom types (ORM models).
@@ -474,33 +405,25 @@ class MsgspecSerializer(BaseSerializer):
                 return hook.decode(obj)
 
             # Recursively process dict values, only create new if changes
-            new_dict: dict[Any, Any] | None = None
+            result = obj
             for key, value in obj.items():
                 new_value = self._decode_sync_types(value)
                 if new_value is not value:
-                    if new_dict is None:
-                        new_dict = {}
-                        for k, v in obj.items():
-                            if k == key:
-                                break
-                            new_dict[k] = v
-                    new_dict[key] = new_value
-                elif new_dict is not None:
-                    new_dict[key] = new_value
-            return new_dict if new_dict is not None else obj
+                    if result is obj:
+                        result = dict.copy(obj)
+                    result[key] = new_value
+            return result
 
         # Handle lists - only create new if changes
         if isinstance(obj, list):
-            new_list: list[Any] | None = None
+            result = obj
             for i, item in enumerate(obj):
                 new_item = self._decode_sync_types(item)
                 if new_item is not item:
-                    if new_list is None:
-                        new_list = obj[:i]
-                    new_list.append(new_item)
-                elif new_list is not None:
-                    new_list.append(new_item)
-            return new_list if new_list is not None else obj
+                    if result is obj:
+                        result = list.copy(obj)
+                    result[i] = new_item
+            return result
 
         # Handle tuples (returned as tuples)
         if isinstance(obj, tuple):
@@ -509,47 +432,22 @@ class MsgspecSerializer(BaseSerializer):
         return obj
 
     def _needs_async_processing(self, obj: Any) -> bool:
-        """Check if object contains types requiring async processing.
-
-        Optimized with pre-cached async markers for O(1) lookup.
-        Early return when no async hooks registered.
-        """
-        if not self._async_markers:
-            return False
-        return self._needs_async_impl(obj)
-
-    def _needs_async_impl(self, obj: Any) -> bool:
-        """Internal implementation of async detection.
-
-        Uses frozenset.isdisjoint for faster check than intersection.
-        """
+        """Check the live registry for async hooks before starting database work."""
         if isinstance(obj, dict):
-            # Fast O(1) check: isdisjoint is faster than intersection for detection
-            if not self._async_markers.isdisjoint(obj.keys()):
+            if isinstance(self._registry.find_decoder(obj), AsyncTypeHook):
                 return True
-            # Recursively check nested structures - only containers can have ORM refs
-            for value in obj.values():
-                if isinstance(value, dict):
-                    if self._needs_async_impl(value):
-                        return True
-                elif isinstance(value, (list, tuple)):
-                    if self._needs_async_impl(value):
-                        return True
+            values = obj.values()
+        elif isinstance(obj, (list, tuple)):
+            values = obj
+        else:
             return False
 
-        if isinstance(obj, (list, tuple)):
-            for item in obj:
-                if isinstance(item, dict):
-                    if self._needs_async_impl(item):
-                        return True
-                elif isinstance(item, (list, tuple)):
-                    if self._needs_async_impl(item):
-                        return True
-            return False
-
+        for value in values:
+            if isinstance(value, _CONTAINERS) and self._needs_async_processing(value):
+                return True
         return False
 
-    async def _decode_async_types(self, obj: Any) -> Any:
+    async def _decode_async_types(self, obj: Any, *, decode_root: bool = True) -> Any:
         """Decode types requiring async processing (ORM models).
 
         Performance optimizations:
@@ -560,9 +458,9 @@ class MsgspecSerializer(BaseSerializer):
         - Tuple isinstance checks for single C-level type checks
         """
         # Collect all async tasks - simple list of awaitables
-        tasks: list[Any] = []
+        references: list[tuple[AsyncTypeHook[Any], dict[str, Any]]] = []
 
-        def collect_tasks(value: Any) -> Any:
+        def collect_tasks(value: Any, *, decode_dict: bool = True) -> Any:
             """Recursively collect async tasks and return modified structure."""
             # Fast path for None
             if value is None:
@@ -578,15 +476,18 @@ class MsgspecSerializer(BaseSerializer):
 
             if isinstance(value, dict):
                 # Check for async hook (ORM models)
-                hook = self._registry.find_decoder(value)
-                if hook is not None and isinstance(hook, AsyncTypeHook):
-                    # Create placeholder and record task
-                    placeholder = {"__pending__": len(tasks)}
-                    tasks.append(hook.decode_async(value))
+                hook = self._registry.find_decoder(value) if decode_dict else None
+                if isinstance(hook, AsyncTypeHook):
+                    if len(references) >= _MAX_ASYNC_REFERENCES:
+                        raise InvalidTaskPayload(
+                            "Too many asynchronous references in task parameters"
+                        )
+                    placeholder = _PendingReference(len(references))
+                    references.append((hook, value))
                     return placeholder
 
                 # Process dict values recursively (in-place mutation)
-                for k, v in list(value.items()):
+                for k, v in value.items():
                     new_v = collect_tasks(v)
                     if new_v is not v:
                         value[k] = new_v
@@ -607,29 +508,38 @@ class MsgspecSerializer(BaseSerializer):
             return value
 
         # First pass: collect all async tasks
-        result = collect_tasks(obj)
+        result = collect_tasks(obj, decode_dict=decode_root)
 
         # If no async tasks, return immediately
-        if not tasks:
+        if not references:
             return result
 
-        # Execute all async tasks
-        if len(tasks) == 1:
-            # Avoid gather overhead for single task
-            resolved_values = [await tasks[0]]
-        else:
-            # Parallel execution for multiple tasks
-            resolved_values = list(await asyncio.gather(*tasks))
+        # Bound concurrent database lookups even for messages with many model references.
+        resolved_values = []
+        batch_size = 16
+        for offset in range(0, len(references), batch_size):
+            batch = references[offset : offset + batch_size]
+            if len(batch) == 1:
+                hook, value = batch[0]
+                resolved_values.append(await hook.decode_async(value))
+            else:
+                pending = [asyncio.create_task(hook.decode_async(value)) for hook, value in batch]
+                try:
+                    resolved_values.extend(await asyncio.gather(*pending))
+                except BaseException:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    raise
 
         # Second pass: replace placeholders with resolved values
         def replace_placeholders(value: Any) -> Any:
             """Replace placeholder dicts with resolved values."""
+            if isinstance(value, _PendingReference):
+                return resolved_values[value.index]
             if isinstance(value, dict):
-                pending = value.get("__pending__")
-                if pending is not None:
-                    return resolved_values[pending]
                 # Process dict values (in-place mutation)
-                for k, v in list(value.items()):
+                for k, v in value.items():
                     new_v = replace_placeholders(v)
                     if new_v is not v:
                         value[k] = new_v

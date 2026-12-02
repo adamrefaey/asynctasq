@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from asynctasq.drivers import DriverType
+from asynctasq.drivers._sql import validate_table_name
 
 
 class RedisConfig(BaseSettings):
@@ -28,10 +29,11 @@ class RedisConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    url: str = "redis://localhost:6379"
-    password: str | None = None
+    url: str = Field(default="redis://localhost:6379", repr=False)
+    password: str | None = Field(default=None, repr=False)
     db: int = 0
     max_connections: int = 100
     warmup_connections: int = 0  # Pre-establish connections to avoid cold-start latency
@@ -89,13 +91,14 @@ class SQSConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     region: str = "us-east-1"
-    queue_url_prefix: str | None = None
-    endpoint_url: str | None = None
-    aws_access_key_id: str | None = None
-    aws_secret_access_key: str | None = None
+    queue_url_prefix: str | None = Field(default=None, repr=False)
+    endpoint_url: str | None = Field(default=None, repr=False)
+    aws_access_key_id: str | None = Field(default=None, repr=False)
+    aws_secret_access_key: str | None = Field(default=None, repr=False)
 
 
 class PostgresConfig(BaseSettings):
@@ -118,14 +121,20 @@ class PostgresConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    dsn: str = "postgresql://test:test@localhost:5432/test_db"
+    dsn: str = Field(default="postgresql://test:test@localhost:5432/test_db", repr=False)
     queue_table: str = "task_queue"
     dead_letter_table: str = "dead_letter_queue"
     min_pool_size: int = 10
     max_pool_size: int = 10
     warmup_connections: int = 0  # Pre-establish connections to avoid cold-start latency
+
+    @field_validator("queue_table", "dead_letter_table")
+    @classmethod
+    def validate_tables(cls, value: str) -> str:
+        return validate_table_name(value)
 
     @field_validator("min_pool_size")
     @classmethod
@@ -177,14 +186,20 @@ class MySQLConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    dsn: str = "mysql://test:test@localhost:3306/test_db"
+    dsn: str = Field(default="mysql://test:test@localhost:3306/test_db", repr=False)
     queue_table: str = "task_queue"
     dead_letter_table: str = "dead_letter_queue"
     min_pool_size: int = 10
     max_pool_size: int = 10
     warmup_connections: int = 0  # Pre-establish connections to avoid cold-start latency
+
+    @field_validator("queue_table", "dead_letter_table")
+    @classmethod
+    def validate_tables(cls, value: str) -> str:
+        return validate_table_name(value)
 
     @field_validator("min_pool_size")
     @classmethod
@@ -234,9 +249,10 @@ class RabbitMQConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    url: str = "amqp://guest:guest@localhost:5672/"
+    url: str = Field(default="amqp://guest:guest@localhost:5672/", repr=False)
     exchange_name: str = "asynctasq"
     prefetch_count: int = 1
     delayed_task_interval: float = 1.0  # Interval for background delayed task processing
@@ -268,9 +284,10 @@ class EventsConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    redis_url: str | None = None
+    redis_url: str | None = Field(default=None, repr=False)
     channel: str = "asynctasq:events"
     enable_event_emitter_redis: bool = False
     enable_all: bool = False  # Events are disabled by default for performance
@@ -297,6 +314,7 @@ class TaskDefaultsConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     queue: str = "default"
@@ -345,6 +363,7 @@ class ProcessPoolConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     size: int | None = None
@@ -366,9 +385,13 @@ class RepositoryConfig(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     keep_completed_tasks: bool = False
+
+
+DEFAULT_MAX_TASK_PAYLOAD_BYTES = 16 * 1024 * 1024
 
 
 class Config(BaseSettings):
@@ -381,6 +404,9 @@ class Config(BaseSettings):
 
     Environment variables:
         ASYNCTASQ_DRIVER: Driver type [redis, sqs, postgres, mysql, rabbitmq] (default: redis)
+        ASYNCTASQ_TASK_MODULES: JSON array of application modules to load before consuming tasks
+        ASYNCTASQ_TASK_SIGNING_KEY: 32-byte message authentication key encoded as hex
+        ASYNCTASQ_MAX_TASK_PAYLOAD_BYTES: Maximum encoded task size (default: 16 MiB)
 
     Nested configurations use their own prefixes:
     - ASYNCTASQ_REDIS_*: RedisConfig settings
@@ -399,6 +425,7 @@ class Config(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # Class-level storage for the global Config singleton. Use classmethods
@@ -407,6 +434,9 @@ class Config(BaseSettings):
 
     # Driver selection
     driver: DriverType = "redis"
+    task_modules: tuple[str, ...] = ()
+    task_signing_key: SecretStr | None = None
+    max_task_payload_bytes: int = Field(default=DEFAULT_MAX_TASK_PAYLOAD_BYTES, gt=0)
 
     # Driver-specific configurations
     redis: RedisConfig = Field(default_factory=RedisConfig)
@@ -425,7 +455,17 @@ class Config(BaseSettings):
     sqlalchemy_engine: Any = None
 
     # Tortoise ORM configuration for automatic initialization
-    tortoise_orm: dict[str, Any] | None = None
+    tortoise_orm: dict[str, Any] | None = Field(default=None, repr=False)
+
+    @field_validator("task_signing_key")
+    @classmethod
+    def validate_task_signing_key(cls, value: SecretStr | None) -> SecretStr | None:
+        """Validate the encoded signing key without including it in errors."""
+        if value is not None:
+            key = value.get_secret_value()
+            if len(key) != 64 or any(char not in "0123456789abcdefABCDEF" for char in key):
+                raise ValueError("Task signing key must be 64 hexadecimal characters")
+        return value
 
     @classmethod
     def set(cls, **overrides: Any) -> None:
@@ -444,6 +484,8 @@ class Config(BaseSettings):
     def get(cls) -> Config:
         """Return the global `Config` singleton, initializing with defaults
         and environment variables if it hasn't been set yet."""
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
+        config = cls._instance
+        if config is None:
+            config = cls()
+            cls._instance = config
+        return config

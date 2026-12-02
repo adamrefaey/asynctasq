@@ -1,9 +1,12 @@
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from asyncmy import Pool, create_pool
 
+from ._receipts import DeliveryReceipts
+from ._sql import database_row_id, mysql_connection_kwargs, validate_table_name
 from .base_driver import BaseDriver
 from .retry_utils import RetryStrategy, calculate_retry_delay
 
@@ -34,7 +37,7 @@ class MySQLDriver(BaseDriver):
         - asyncmy library
     """
 
-    dsn: str = "mysql://user:pass@localhost:3306/dbname"
+    dsn: str = field(default="mysql://user:pass@localhost:3306/dbname", repr=False)
     queue_table: str = "task_queue"
     dead_letter_table: str = "dead_letter_queue"
     retry_strategy: RetryStrategy = "exponential"
@@ -44,19 +47,22 @@ class MySQLDriver(BaseDriver):
     keep_completed_tasks: bool = False
     warmup_connections: int = 0
     pool: Pool | None = field(default=None, init=False, repr=False)
-    _receipt_handles: dict[bytes, int] = field(default_factory=dict, init=False, repr=False)
+    _receipt_handles: DeliveryReceipts[tuple[int, datetime]] = field(
+        default_factory=DeliveryReceipts, init=False, repr=False
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("queue_table", "dead_letter_table"):
+            value = validate_table_name(value)
+        super().__setattr__(name, value)
 
     async def connect(self) -> None:
         """Initialize asyncmy connection pool with configurable size."""
         if self.pool is None:
             self.pool = await create_pool(
-                host=self._parse_host(),
-                port=self._parse_port(),
-                user=self._parse_user(),
-                password=self._parse_password(),
-                db=self._parse_database(),
                 minsize=self.min_pool_size,
                 maxsize=self.max_pool_size,
+                **mysql_connection_kwargs(self.dsn),
             )
 
             # Pre-establish connections to avoid cold-start latency
@@ -87,60 +93,6 @@ class MySQLDriver(BaseDriver):
             await self.pool.wait_closed()
             self.pool = None
         self._receipt_handles.clear()
-
-    def _parse_host(self) -> str:
-        """Parse host from DSN."""
-        # Parse mysql://user:pass@host:port/dbname
-        if "://" in self.dsn:
-            part = self.dsn.split("://")[1]
-            if "@" in part:
-                part = part.split("@")[1]
-            if ":" in part:
-                return part.split(":")[0]
-            if "/" in part:
-                return part.split("/")[0]
-            return part
-        return "localhost"
-
-    def _parse_port(self) -> int:
-        """Parse port from DSN."""
-        if "://" in self.dsn:
-            part = self.dsn.split("://")[1]
-            if "@" in part:
-                part = part.split("@")[1]
-            if ":" in part and "/" in part:
-                port_str = part.split(":")[1].split("/")[0]
-                return int(port_str)
-        return 3306
-
-    def _parse_user(self) -> str:
-        """Parse user from DSN."""
-        if "://" in self.dsn:
-            part = self.dsn.split("://")[1]
-            if "@" in part:
-                user_part = part.split("@")[0]
-                if ":" in user_part:
-                    return user_part.split(":")[0]
-                return user_part
-        return "root"
-
-    def _parse_password(self) -> str:
-        """Parse password from DSN."""
-        if "://" in self.dsn:
-            part = self.dsn.split("://")[1]
-            if "@" in part:
-                user_part = part.split("@")[0]
-                if ":" in user_part:
-                    return user_part.split(":")[1]
-        return ""
-
-    def _parse_database(self) -> str:
-        """Parse database name from DSN."""
-        if "://" in self.dsn:
-            part = self.dsn.split("://")[1]
-            if "/" in part:
-                return part.split("/")[1].split("?")[0]
-        return "test_db"
 
     async def init_schema(self) -> None:
         """Initialize database schema for queue and dead-letter tables.
@@ -176,12 +128,15 @@ class MySQLDriver(BaseDriver):
                 """)
 
                 # Add visibility_timeout_seconds column if it doesn't exist (migration)
-                await cursor.execute(f"""
+                await cursor.execute(
+                    """
                     SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS
                     WHERE TABLE_SCHEMA = DATABASE()
-                    AND TABLE_NAME = '{self.queue_table}'
+                    AND TABLE_NAME = %s
                     AND COLUMN_NAME = 'visibility_timeout_seconds'
-                """)
+                    """,
+                    (self.queue_table,),
+                )
                 row = await cursor.fetchone()
                 if row and row[0] == 0:
                     await cursor.execute(f"""
@@ -264,7 +219,7 @@ class MySQLDriver(BaseDriver):
             - Sets visibility timeout (locked_until) to prevent duplicate processing
             - Implements polling with 200ms interval if poll_seconds > 0
             - Auto-recovers stuck tasks (locked_until expired)
-            - Stores task_data -> task_id mapping for ack/nack operations
+            - Tracks the row and its visibility lease for ack/nack operations
         """
         if self.pool is None:
             await self.connect()
@@ -280,7 +235,8 @@ class MySQLDriver(BaseDriver):
             # Includes: 1) pending tasks that are ready and not locked
             #           2) processing tasks with expired locks (stuck/crashed workers)
             query = f"""
-                SELECT id, payload, visibility_timeout_seconds FROM {self.queue_table}
+                SELECT id, payload, DATE_ADD(NOW(6), INTERVAL visibility_timeout_seconds SECOND)
+                FROM {self.queue_table}
                 WHERE queue_name = %s
                   AND (
                     (status = 'pending' AND available_at <= NOW(6) AND (locked_until IS NULL OR locked_until < NOW(6)))
@@ -301,7 +257,7 @@ class MySQLDriver(BaseDriver):
                         if row:
                             task_id = row[0]
                             task_data = bytes(row[1])
-                            visibility_timeout_seconds = row[2]
+                            locked_until = row[2]
 
                             # Update status and set visibility timeout using the per-task value
                             # Increment current_attempt ONLY if status was 'pending' (new attempt)
@@ -312,19 +268,17 @@ class MySQLDriver(BaseDriver):
                                 UPDATE {self.queue_table}
                                 SET current_attempt = IF(status = 'pending', current_attempt + 1, current_attempt),
                                     status = 'processing',
-                                    locked_until = DATE_ADD(NOW(6), INTERVAL %s SECOND),
+                                    locked_until = %s,
                                     updated_at = NOW(6)
                                 WHERE id = %s
                                 """,
-                                (visibility_timeout_seconds, task_id),
+                                (locked_until, task_id),
                             )
 
-                            # Store mapping from task_data to task_id for ack/nack
-                            # Note: Uses task_data as key (matching SQS/RabbitMQ pattern)
-                            self._receipt_handles[task_data] = task_id
-
                             await conn.commit()
-                            return task_data
+                            return self._receipt_handles.add(
+                                queue_name, task_data, (task_id, locked_until)
+                            )
                         else:
                             await conn.rollback()
                 except Exception:
@@ -349,8 +303,8 @@ class MySQLDriver(BaseDriver):
         """Acknowledge successful processing and mark task as completed.
 
         Args:
-            queue_name: Name of the queue (unused but required by protocol)
-            receipt_handle: Receipt handle from dequeue (UUID bytes)
+            queue_name: Name of the queue
+            receipt_handle: Unmodified bytes object returned by dequeue
 
         Implementation:
             If keep_completed_tasks is True: Updates status to 'completed' to maintain task history.
@@ -360,34 +314,37 @@ class MySQLDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        task_id = self._receipt_handles.get(receipt_handle)
-        if task_id:
+        receipt = self._receipt_handles.get(queue_name, receipt_handle)
+        if receipt is not None:
             async with self.pool.acquire() as conn:
                 await conn.begin()
                 try:
                     async with conn.cursor() as cursor:
                         if self.keep_completed_tasks:
                             await cursor.execute(
-                                f"UPDATE {self.queue_table} SET status = 'completed', updated_at = NOW(6) WHERE id = %s",
-                                (task_id,),
+                                f"""
+                                UPDATE {self.queue_table} SET status = 'completed', updated_at = NOW(6)
+                                WHERE id = %s AND locked_until = %s AND status = 'processing'
+                                """,
+                                receipt,
                             )
                         else:
                             await cursor.execute(
-                                f"DELETE FROM {self.queue_table} WHERE id = %s",
-                                (task_id,),
+                                f"DELETE FROM {self.queue_table} WHERE id = %s AND locked_until = %s AND status = 'processing'",
+                                receipt,
                             )
                     await conn.commit()
                 except Exception:
                     await conn.rollback()
                     raise
-            self._receipt_handles.pop(receipt_handle, None)
+            self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def nack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Reject task for retry or move to dead letter queue.
 
         Args:
-            queue_name: Name of the queue (unused but required by protocol)
-            receipt_handle: Receipt handle from dequeue (UUID bytes)
+            queue_name: Name of the queue
+            receipt_handle: Unmodified bytes object returned by dequeue
 
         Implementation:
             - Checks current_attempt (already incremented by dequeue)
@@ -407,9 +364,10 @@ class MySQLDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        task_id = self._receipt_handles.get(receipt_handle)
-        if not task_id:
+        receipt = self._receipt_handles.get(queue_name, receipt_handle)
+        if receipt is None:
             return
+        task_id, locked_until = receipt
 
         async with self.pool.acquire() as conn:
             await conn.begin()
@@ -417,8 +375,11 @@ class MySQLDriver(BaseDriver):
                 async with conn.cursor() as cursor:
                     # Get current attempt
                     await cursor.execute(
-                        f"SELECT current_attempt, max_attempts, queue_name, payload FROM {self.queue_table} WHERE id = %s",
-                        (task_id,),
+                        f"""
+                        SELECT current_attempt, max_attempts, queue_name, payload FROM {self.queue_table}
+                        WHERE id = %s AND locked_until = %s AND status = 'processing' FOR UPDATE
+                        """,
+                        (task_id, locked_until),
                     )
                     row = await cursor.fetchone()
 
@@ -462,14 +423,14 @@ class MySQLDriver(BaseDriver):
                 await conn.rollback()
                 raise
 
-        self._receipt_handles.pop(receipt_handle, None)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def mark_failed(self, queue_name: str, receipt_handle: bytes) -> None:
         """Mark task as permanently failed (move to dead letter queue).
 
         Args:
             queue_name: Name of the queue
-            receipt_handle: Receipt handle from dequeue (UUID bytes)
+            receipt_handle: Unmodified bytes object returned by dequeue
 
         Implementation:
             Moves task to dead_letter_queue and removes from main queue.
@@ -479,9 +440,10 @@ class MySQLDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        task_id = self._receipt_handles.get(receipt_handle)
-        if not task_id:
+        receipt = self._receipt_handles.get(queue_name, receipt_handle)
+        if receipt is None:
             return
+        task_id, locked_until = receipt
 
         async with self.pool.acquire() as conn:
             await conn.begin()
@@ -489,8 +451,11 @@ class MySQLDriver(BaseDriver):
                 async with conn.cursor() as cursor:
                     # Get task data
                     await cursor.execute(
-                        f"SELECT queue_name, payload, current_attempt FROM {self.queue_table} WHERE id = %s",
-                        (task_id,),
+                        f"""
+                        SELECT queue_name, payload, current_attempt FROM {self.queue_table}
+                        WHERE id = %s AND locked_until = %s AND status = 'processing' FOR UPDATE
+                        """,
+                        (task_id, locked_until),
                     )
                     row = await cursor.fetchone()
 
@@ -517,7 +482,7 @@ class MySQLDriver(BaseDriver):
                 await conn.rollback()
                 raise
 
-        self._receipt_handles.pop(receipt_handle, None)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def get_queue_size(
         self, queue_name: str, include_delayed: bool, include_in_flight: bool
@@ -712,6 +677,9 @@ class MySQLDriver(BaseDriver):
         Returns:
             Raw payload bytes or None if not found
         """
+        row_id = database_row_id(task_id)
+        if row_id is None:
+            return None
         if self.pool is None:
             await self.connect()
             assert self.pool is not None
@@ -719,7 +687,7 @@ class MySQLDriver(BaseDriver):
         q = f"SELECT payload FROM {self.queue_table} WHERE id = %s"
         async with self.pool.acquire() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(q, (task_id,))
+                await cursor.execute(q, (row_id,))
                 row = await cursor.fetchone()
                 if not row:
                     return None
@@ -731,12 +699,15 @@ class MySQLDriver(BaseDriver):
 
         Returns True if retried, False if not found.
         """
+        row_id = database_row_id(task_id)
+        if row_id is None:
+            return False
         if self.pool is None:
             await self.connect()
             assert self.pool is not None
 
         # Dead-letter table columns: id, queue_name, payload, current_attempt, error_message, failed_at
-        sel = f"SELECT queue_name, payload, current_attempt FROM {self.dead_letter_table} WHERE id = %s"
+        sel = f"SELECT queue_name, payload, current_attempt FROM {self.dead_letter_table} WHERE id = %s FOR UPDATE"
         ins = f"INSERT INTO {self.queue_table} (queue_name, payload, available_at, status, current_attempt, max_attempts, created_at) VALUES (%s, %s, NOW(6), 'pending', %s, %s, NOW(6))"
         del_q = f"DELETE FROM {self.dead_letter_table} WHERE id = %s"
 
@@ -744,7 +715,7 @@ class MySQLDriver(BaseDriver):
             await conn.begin()
             try:
                 async with conn.cursor() as cursor:
-                    await cursor.execute(sel, (task_id,))
+                    await cursor.execute(sel, (row_id,))
                     row = await cursor.fetchone()
                     if not row:
                         await conn.rollback()
@@ -771,7 +742,7 @@ class MySQLDriver(BaseDriver):
                             config.task_defaults.max_attempts,
                         ),
                     )
-                    await cursor.execute(del_q, (task_id,))
+                    await cursor.execute(del_q, (row_id,))
                 await conn.commit()
                 return True
             except Exception:
@@ -780,6 +751,9 @@ class MySQLDriver(BaseDriver):
 
     async def delete_task(self, task_id: str) -> bool:
         """Delete a task from queue or dead-letter tables. Returns True if deleted."""
+        row_id = database_row_id(task_id)
+        if row_id is None:
+            return False
         if self.pool is None:
             await self.connect()
             assert self.pool is not None
@@ -789,11 +763,11 @@ class MySQLDriver(BaseDriver):
 
         async with self.pool.acquire() as conn:
             async with conn.cursor() as cursor:
-                await cursor.execute(del_q, (task_id,))
+                await cursor.execute(del_q, (row_id,))
                 # Try dead-letter if not found in queue
                 if getattr(cursor, "rowcount", 0) > 0:
                     return True
-                await cursor.execute(del_dlq, (task_id,))
+                await cursor.execute(del_dlq, (row_id,))
                 return getattr(cursor, "rowcount", 0) > 0
 
     async def get_worker_stats(self) -> list[dict[str, Any]]:
