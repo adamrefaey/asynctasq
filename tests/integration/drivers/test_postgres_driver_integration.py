@@ -248,8 +248,9 @@ class TestPostgresDriverWithRealPostgres:
             assert receipt is not None
 
             # Verify task data via database
-            task_id = postgres_driver._receipt_handles.get(receipt)
-            assert task_id is not None
+            lease = postgres_driver._receipt_handles.get("default", receipt)
+            assert lease is not None
+            task_id, _ = lease
             result = await postgres_driver.pool.fetchrow(
                 f"SELECT payload FROM {TEST_QUEUE_TABLE} WHERE id = $1", task_id
             )
@@ -364,8 +365,9 @@ class TestPostgresDriverWithRealPostgres:
         assert receipt is not None
 
         # Assert
-        task_id = postgres_driver._receipt_handles.get(receipt)
-        assert task_id is not None
+        lease = postgres_driver._receipt_handles.get("default", receipt)
+        assert lease is not None
+        task_id, _ = lease
         result = await postgres_conn.fetchrow(
             f"SELECT status, locked_until FROM {TEST_QUEUE_TABLE} WHERE id = $1", task_id
         )
@@ -398,8 +400,9 @@ class TestPostgresDriverWithRealPostgres:
         # Assert
         assert len(receipts) == 3
         for i, receipt in enumerate(receipts):
-            task_id = postgres_driver._receipt_handles.get(receipt)
-            assert task_id is not None
+            lease = postgres_driver._receipt_handles.get("default", receipt)
+            assert lease is not None
+            task_id, _ = lease
             result = await postgres_driver.pool.fetchrow(
                 f"SELECT payload FROM {TEST_QUEUE_TABLE} WHERE id = $1", task_id
             )
@@ -532,7 +535,7 @@ class TestPostgresDriverWithRealPostgres:
         assert count == 0
 
         # Receipt handle should be cleared
-        assert receipt not in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_ack_invalid_receipt_is_safe(self, postgres_driver: PostgresDriver) -> None:
@@ -567,7 +570,7 @@ class TestPostgresDriverWithRealPostgres:
         assert result["status"] == "pending"
 
         # Receipt handle should be cleared
-        assert receipt not in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_nack_exponential_backoff(
@@ -842,7 +845,7 @@ class TestPostgresDriverWithRealPostgres:
         await postgres_driver.ack("default", receipt)  # Second ack
 
         # Assert - should not raise, receipt handle should be cleared
-        assert receipt not in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_nack_then_ack_is_safe(self, postgres_driver: PostgresDriver) -> None:
@@ -857,7 +860,7 @@ class TestPostgresDriverWithRealPostgres:
         await postgres_driver.ack("default", receipt)  # Should not raise
 
         # Assert - receipt handle should be cleared
-        assert receipt not in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_ack_after_task_deleted(
@@ -870,15 +873,16 @@ class TestPostgresDriverWithRealPostgres:
         assert receipt is not None
 
         # Manually delete the task
-        task_id = postgres_driver._receipt_handles.get(receipt)
-        assert task_id is not None
+        lease = postgres_driver._receipt_handles.get("default", receipt)
+        assert lease is not None
+        task_id, _ = lease
         await postgres_conn.execute(f"DELETE FROM {TEST_QUEUE_TABLE} WHERE id = $1", task_id)
 
         # Act - ack should not raise
         await postgres_driver.ack("default", receipt)
 
         # Assert - receipt handle should be cleared
-        assert receipt not in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_nack_after_task_deleted(
@@ -891,15 +895,16 @@ class TestPostgresDriverWithRealPostgres:
         assert receipt is not None
 
         # Manually delete the task
-        task_id = postgres_driver._receipt_handles.get(receipt)
-        assert task_id is not None
+        lease = postgres_driver._receipt_handles.get("default", receipt)
+        assert lease is not None
+        task_id, _ = lease
         await postgres_conn.execute(f"DELETE FROM {TEST_QUEUE_TABLE} WHERE id = $1", task_id)
 
         # Act - nack should not raise
         await postgres_driver.nack("default", receipt)
 
         # Assert - receipt handle should be cleared
-        assert receipt not in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_operations_auto_connect(self, postgres_dsn: str) -> None:
@@ -984,8 +989,8 @@ class TestPostgresDriverWithRealPostgres:
         await postgres_driver.ack("default", receipt1)
 
         # Assert
-        assert receipt1 not in postgres_driver._receipt_handles
-        assert receipt2 in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt1) is None
+        assert postgres_driver._receipt_handles.get("default", receipt2) is not None
         assert len(postgres_driver._receipt_handles) == 1
 
         # Cleanup
@@ -1009,8 +1014,8 @@ class TestPostgresDriverWithRealPostgres:
         await postgres_driver.nack("default", receipt1)
 
         # Assert
-        assert receipt1 not in postgres_driver._receipt_handles
-        assert receipt2 in postgres_driver._receipt_handles
+        assert postgres_driver._receipt_handles.get("default", receipt1) is None
+        assert postgres_driver._receipt_handles.get("default", receipt2) is not None
         assert len(postgres_driver._receipt_handles) == 1
 
         # Cleanup
@@ -1059,8 +1064,9 @@ class TestPostgresDriverWithRealPostgres:
         receipt = await postgres_driver.dequeue("default", poll_seconds=0)
         assert receipt is not None
 
-        task_id = postgres_driver._receipt_handles.get(receipt)
-        assert task_id is not None
+        lease = postgres_driver._receipt_handles.get("default", receipt)
+        assert lease is not None
+        task_id, _ = lease
 
         # Expire the lock
         await postgres_conn.execute(
@@ -1130,35 +1136,27 @@ class TestPostgresDriverWithRealPostgres:
         assert dlq_count == 1
 
     @mark.asyncio
-    async def test_dequeue_skips_expired_locked_tasks(
-        self, postgres_driver: PostgresDriver, postgres_conn: asyncpg.Connection
+    @mark.parametrize("settle", ["ack", "nack", "mark_failed"])
+    async def test_stale_receipt_cannot_settle_reclaimed_task(
+        self, postgres_driver: PostgresDriver, postgres_conn: asyncpg.Connection, settle: str
     ) -> None:
-        """Dequeue should skip tasks with expired locks and make them available."""
-        # Arrange
-        await postgres_driver.enqueue("default", b"task1")
-        await postgres_driver.enqueue("default", b"task2")
-
-        # Dequeue task1 (locks it)
-        receipt1 = await postgres_driver.dequeue("default", poll_seconds=0)
-        assert receipt1 is not None
-
-        # Manually expire the lock
-        task_id = postgres_driver._receipt_handles.get(receipt1)
-        assert task_id is not None
+        await postgres_driver.enqueue("default", b"stuck_task")
+        expired = await postgres_driver.dequeue("default")
+        assert expired is not None
         await postgres_conn.execute(
-            f"UPDATE {TEST_QUEUE_TABLE} SET locked_until = NOW() - INTERVAL '1 second', status = 'pending' WHERE id = $1",
-            task_id,
+            f"UPDATE {TEST_QUEUE_TABLE} SET locked_until = NOW() - INTERVAL '1 second' WHERE queue_name = $1",
+            "default",
         )
 
-        # Act - dequeue should now get task1 again (lock expired)
-        receipt2 = await postgres_driver.dequeue("default", poll_seconds=0)
-        assert receipt2 is not None
+        current = await postgres_driver.dequeue("default")
+        assert current is not None
+        assert current == expired and current is not expired
 
-        # Assert - should be able to get task1 (expired) or task2
-        # The order depends on created_at, but both should be available
-        task_id2 = postgres_driver._receipt_handles.get(receipt2)
-        assert task_id2 is not None
-        assert task_id2 in [task_id, task_id + 1]  # Either same task or next
+        await getattr(postgres_driver, settle)("default", expired)
+        assert await postgres_driver.get_running_tasks() == [(b"stuck_task", "default")]
+        assert await postgres_driver.get_tasks(status="failed", queue="default") == ([], 0)
+        await postgres_driver.ack("default", current)
+        assert not await postgres_driver.get_running_tasks()
 
     @mark.asyncio
     async def test_get_queue_size_empty_queue_all_combinations(
@@ -1278,8 +1276,9 @@ class TestPostgresDriverWithRealPostgres:
         receipt = await postgres_driver.dequeue("default", poll_seconds=0)
         assert receipt is not None
 
-        task_id = postgres_driver._receipt_handles.get(receipt)
-        assert task_id is not None
+        lease = postgres_driver._receipt_handles.get("default", receipt)
+        assert lease is not None
+        task_id, _ = lease
 
         # Verify task is locked
         result = await postgres_conn.fetchrow(
@@ -1386,8 +1385,9 @@ class TestPostgresDriverWithRealPostgres:
         # Move one to processing
         receipt = await postgres_driver.dequeue("default", poll_seconds=0)
         assert receipt is not None
-        task_id = postgres_driver._receipt_handles.get(receipt)
-        assert task_id is not None
+        lease = postgres_driver._receipt_handles.get("default", receipt)
+        assert lease is not None
+        task_id, _ = lease
 
         # Act - running tasks (returns list of (bytes, queue_name) tuples)
         running = await postgres_driver.get_running_tasks(limit=10)
@@ -1642,8 +1642,9 @@ class TestPostgresDriverEdgeCases:
             assert receipt is not None
 
             # Verify data via database
-            task_id = postgres_driver._receipt_handles.get(receipt)
-            assert task_id is not None
+            lease = postgres_driver._receipt_handles.get("default", receipt)
+            assert lease is not None
+            task_id, _ = lease
             result = await postgres_driver.pool.fetchrow(
                 f"SELECT payload FROM {TEST_QUEUE_TABLE} WHERE id = $1", task_id
             )

@@ -23,6 +23,26 @@ _MODULE_SUFFIX: Final[str] = "__"
 _module_counter: int = 0
 
 
+def wire_module_name(module_name: str) -> str:
+    """Use the same name for a script in its main process and a spawned child."""
+    if module_name == "__mp_main__" or module_name.startswith(_MODULE_PREFIX):
+        return "__main__"
+    return module_name
+
+
+def loaded_module_member(module_name: str, member_name: str) -> Any:
+    """Resolve a wire reference against code already loaded by the application."""
+    module = sys.modules.get(module_name)
+    if module is None:
+        raise ImportError("Task or model module is not loaded in this process")
+
+    # A module-level __getattr__ can execute code, including lazy imports.
+    try:
+        return vars(module)[member_name]
+    except KeyError:
+        raise AttributeError("Task or model name is not defined in the loaded module") from None
+
+
 # Module-level LRU cache for standard imports (avoids repeated __import__ overhead)
 # maxsize=256 covers typical worker scenarios with many task types
 @lru_cache(maxsize=256)
@@ -32,7 +52,7 @@ def _cached_import(module_name: str) -> Any:
 
 
 class FunctionResolver:
-    """Resolves function references from module paths for FunctionTask deserialization.
+    """Resolves local references for trusted inter-process communication.
 
     Caches loaded modules to avoid re-executing module-level code on repeated imports.
 

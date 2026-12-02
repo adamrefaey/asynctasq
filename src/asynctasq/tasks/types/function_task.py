@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import functools
+from importlib import import_module
 import inspect
 from typing import Any, Protocol, TypeGuard, final, overload
 
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.tasks.core.base_task import BaseTask
+from asynctasq.tasks.services.function_resolver import loaded_module_member, wire_module_name
 
 
 def _is_async_callable(func: Callable[..., Any]) -> TypeGuard[Callable[..., Awaitable[Any]]]:
@@ -34,6 +36,21 @@ def _run_async_in_subprocess(
     from asynctasq.utils.loop import run
 
     return run(async_wrapper())
+
+
+def _run_task_function_in_subprocess(
+    module_name: str, function_name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Any:
+    """Run a task function reference created by the parent process."""
+    if module_name != "__main__":
+        import_module(module_name)
+    wrapper = loaded_module_member(module_name, function_name)
+    if not isinstance(wrapper, TaskFunctionWrapper):
+        raise TypeError("Process function is not registered with @task")
+    func = wrapper.__wrapped__
+    if _is_async_callable(func):
+        return _run_async_in_subprocess(func, args, kwargs)
+    return func(*args, **kwargs)
 
 
 @final
@@ -138,10 +155,10 @@ class FunctionTask(BaseTask):
         pool = get_default_manager().get_async_pool()
         loop = asyncio.get_running_loop()
 
-        # Use module-level helper for ProcessPoolExecutor compatibility
-        return await loop.run_in_executor(
-            pool, _run_async_in_subprocess, self.func, self.args, self.kwargs
+        call = self._registered_process_call() or functools.partial(
+            _run_async_in_subprocess, self.func, self.args, self.kwargs
         )
+        return await loop.run_in_executor(pool, call)
 
     async def _execute_sync(self) -> Any:
         """Execute sync function via thread pool or process pool."""
@@ -149,8 +166,21 @@ class FunctionTask(BaseTask):
         partial_func = functools.partial(self.func, *self.args, **self.kwargs)
 
         if self._use_process:
-            return await self._execute_sync_process(partial_func, loop)
+            return await self._execute_sync_process(
+                self._registered_process_call() or partial_func, loop
+            )
         return await self._execute_sync_thread(partial_func, loop)
+
+    def _registered_process_call(self) -> Callable[[], Any] | None:
+        if not getattr(self.func, "_is_task", False):
+            return None
+        return functools.partial(
+            _run_task_function_in_subprocess,
+            wire_module_name(self.func.__module__),
+            self.func.__name__,
+            self.args,
+            self.kwargs,
+        )
 
     async def _execute_sync_thread(
         self, func: Callable[[], Any], loop: asyncio.AbstractEventLoop

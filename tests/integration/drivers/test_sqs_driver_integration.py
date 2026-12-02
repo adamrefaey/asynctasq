@@ -1,26 +1,4 @@
-"""
-Integration tests for SQSDriver using LocalStack.
-
-These tests use LocalStack to provide a real SQS instance for testing.
-LocalStack is the recommended approach for testing aioboto3 code since
-moto does not support aiobotocore/aioboto3.
-
-Setup:
-    1. You can either setup the infrastructure of the integration tests locally or using the docker image
-        A) Local
-            1. Install LocalStack: uv tool install localstack
-            2. Run the scripts under `tests/infrastructure/localstack-init/ready.d/`
-            3. Start LocalStack: localstack start
-        B) Docker
-            1. Navigate to `tests/infrastructure` which has the docker compose file
-            2. Run the container: docker compose up -d
-
-    2. Then you can run these tests: pytest -m integration
-
-Note:
-    These are INTEGRATION tests, not unit tests. They require LocalStack running.
-    Mark them with @mark.integration and run separately from unit tests.
-"""
+"""Integration tests for SQSDriver against the Moto SQS emulator."""
 
 import asyncio
 from collections.abc import AsyncGenerator
@@ -36,18 +14,18 @@ from asynctasq.drivers.sqs_driver import SQSDriver
 
 # Test configuration
 TEST_REGION = "us-east-1"
-LOCALSTACK_ENDPOINT = "http://localhost:4566"
-TEST_QUEUE_NAME = "test-queue"  # Use the queue created by LocalStack init script
+SQS_ENDPOINT = "http://localhost:4566"
+TEST_QUEUE_NAME = "test-queue"
 
 
 @fixture(scope="session")
-def localstack_endpoint() -> str:
+def sqs_endpoint() -> str:
     """
-    LocalStack endpoint URL.
+    SQS emulator endpoint URL.
 
-    Override this fixture in conftest.py if using custom LocalStack configuration.
+    Override this fixture in conftest.py if using custom the emulator configuration.
     """
-    return LOCALSTACK_ENDPOINT
+    return SQS_ENDPOINT
 
 
 @fixture(scope="session")
@@ -57,18 +35,18 @@ def aws_region() -> str:
 
 
 @pytest_asyncio.fixture
-async def sqs_client(localstack_endpoint: str, aws_region: str) -> AsyncGenerator:
+async def sqs_client(sqs_endpoint: str, aws_region: str) -> AsyncGenerator:
     """
-    Create an aioboto3 SQS client for LocalStack.
+    Create an aioboto3 SQS client for the emulator.
 
-    Note: LocalStack doesn't require real AWS credentials.
+    Note: The emulator doesn't require real AWS credentials.
     """
     session = aioboto3.Session()
     client_cm = cast(
         Any,
         session.client(
             "sqs",
-            endpoint_url=localstack_endpoint,
+            endpoint_url=sqs_endpoint,
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
@@ -81,14 +59,14 @@ async def sqs_client(localstack_endpoint: str, aws_region: str) -> AsyncGenerato
 @pytest_asyncio.fixture
 async def sqs_driver(aws_region: str) -> AsyncGenerator[SQSDriver, None]:
     """
-    Create an SQSDriver instance configured for LocalStack.
+    Create an SQSDriver instance configured for the emulator.
     """
     driver = SQSDriver(
         region_name=aws_region,
         aws_access_key_id="test",
         aws_secret_access_key="test",
-        endpoint_url=LOCALSTACK_ENDPOINT,  # Point to LocalStack
-        queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",  # LocalStack queue URL format
+        endpoint_url=SQS_ENDPOINT,  # Local SQS emulator
+        queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",  # Moto queue URL format
     )
 
     # Connect the driver
@@ -105,14 +83,14 @@ async def clean_queue(sqs_client, sqs_driver: SQSDriver) -> AsyncGenerator[None,
     """
     Fixture that ensures the queue is empty before and after tests.
     Automatically applied to all tests in this module.
-    Queue already exists from LocalStack init script.
+    Create the test queue on the emulator before draining it.
 
     Note: We use receive_message + delete_message instead of purge_queue
     because SQS throttles purge_queue to once per 60 seconds, which causes
     test failures when running multiple tests quickly.
     """
-    # Drain queue before test by consuming all messages
-    queue_url = f"{LOCALSTACK_ENDPOINT}/000000000000/{TEST_QUEUE_NAME}"
+    queue = await sqs_client.create_queue(QueueName=TEST_QUEUE_NAME)
+    queue_url = queue["QueueUrl"]
 
     async def drain_queue():
         """Consume and delete all messages from the queue."""
@@ -148,12 +126,12 @@ async def clean_queue(sqs_client, sqs_driver: SQSDriver) -> AsyncGenerator[None,
 
 
 @mark.integration
-class TestSQSDriverWithLocalStack:
-    """Integration tests for SQSDriver using LocalStack."""
+class TestSQSDriverWithEmulator:
+    """Integration tests for SQSDriver using the emulator."""
 
     @mark.asyncio
     async def test_driver_initialization(self, sqs_driver: SQSDriver) -> None:
-        """Test that driver initializes correctly with LocalStack."""
+        """Test that driver initializes correctly with the emulator."""
         assert sqs_driver.client is not None
         assert sqs_driver.region_name == TEST_REGION
 
@@ -376,8 +354,8 @@ class TestSQSDriverWithLocalStack:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
 
         # Act - Enqueue without explicit connect
@@ -402,8 +380,8 @@ class TestSQSDriverWithLocalStack:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
         task_data = json.dumps({"task": "auto_connect_dequeue"}).encode("utf-8")
@@ -432,8 +410,8 @@ class TestSQSDriverWithLocalStack:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
         task_data = json.dumps({"task": "auto_connect_ack"}).encode("utf-8")
@@ -466,8 +444,8 @@ class TestSQSDriverWithLocalStack:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
         task_data = json.dumps({"task": "auto_connect_nack"}).encode("utf-8")
@@ -496,8 +474,8 @@ class TestSQSDriverWithLocalStack:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
         task_data = json.dumps({"task": "auto_connect_size"}).encode("utf-8")
@@ -523,7 +501,7 @@ class TestSQSDriverWithLocalStack:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
+            endpoint_url=SQS_ENDPOINT,
             queue_url_prefix=None,  # This will trigger API call path
         )
         await driver.connect()
@@ -704,7 +682,7 @@ class TestSQSDriverEdgeCases:
             Any,
             session.client(
                 "sqs",
-                endpoint_url=LOCALSTACK_ENDPOINT,
+                endpoint_url=SQS_ENDPOINT,
                 region_name=aws_region,
                 aws_access_key_id="test",
                 aws_secret_access_key="test",
@@ -734,7 +712,7 @@ class TestSQSDriverEdgeCases:
             Any,
             session.client(
                 "sqs",
-                endpoint_url=LOCALSTACK_ENDPOINT,
+                endpoint_url=SQS_ENDPOINT,
                 region_name=aws_region,
                 aws_access_key_id="test",
                 aws_secret_access_key="test",
@@ -755,8 +733,8 @@ class TestSQSDriverEdgeCases:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
         payload1 = json.dumps({"task": "task1"}).encode("utf-8")
@@ -796,8 +774,8 @@ class TestSQSDriverEdgeCases:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
         first_client = driver.client
@@ -813,8 +791,8 @@ class TestSQSDriverEdgeCases:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
         await driver.disconnect()
@@ -988,8 +966,8 @@ class TestSQSDriverAdditionalCoverage:
             region_name=aws_region,
             aws_access_key_id="test",
             aws_secret_access_key="test",
-            endpoint_url=LOCALSTACK_ENDPOINT,
-            queue_url_prefix=f"{LOCALSTACK_ENDPOINT}/000000000000",
+            endpoint_url=SQS_ENDPOINT,
+            queue_url_prefix=f"{SQS_ENDPOINT}/000000000000",
         )
         await driver.connect()
 

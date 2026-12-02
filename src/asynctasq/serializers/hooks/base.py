@@ -248,8 +248,10 @@ class HookRegistry:
             Hook that can decode the data, or None
         """
         for key in data:
-            if key in self._decoder_cache:
-                return self._decoder_cache[key]
+            if (hook := self._decoder_cache.get(key)) is not None:
+                return hook
+        if "__type__" in data and data["__type__"] == "__lazy_orm_proxy__":
+            return self._decoder_cache.get("__lazy_orm_proxy__")
         return None
 
     def get_async_hooks(self) -> list[AsyncTypeHook[Any]]:
@@ -434,12 +436,8 @@ class SerializationPipeline:
             True if async processing is needed
         """
         if isinstance(obj, dict):
-            # Check for async hook markers (ORM types)
-            decoder_cache = self.registry._decoder_cache
-            for key in obj:
-                hook = decoder_cache.get(key)
-                if hook is not None and isinstance(hook, AsyncTypeHook):
-                    return True
+            if isinstance(self.registry.find_decoder(obj), AsyncTypeHook):
+                return True
             # Recursively check values - only containers can have ORM refs
             for value in obj.values():
                 if isinstance(value, dict):

@@ -8,11 +8,15 @@ Testing Strategy:
 - Achieve 100% code coverage when combined with integration tests
 """
 
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from pytest import mark, raises
 
+from asynctasq.drivers._sql import mysql_connection_kwargs
 from asynctasq.drivers.mysql_driver import MySQLDriver
+
+_LOCKED_UNTIL = datetime(2026, 1, 1)
 
 
 @mark.unit
@@ -118,7 +122,7 @@ class TestMySQLDriverErrorHandling:
         """Test that ack() rolls back transaction on exception."""
         # Arrange
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
 
         mock_pool = AsyncMock()
         mock_conn = AsyncMock()
@@ -152,7 +156,7 @@ class TestMySQLDriverErrorHandling:
         """Test that nack() rolls back transaction on exception."""
         # Arrange
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
 
         mock_pool = AsyncMock()
         mock_conn = AsyncMock()
@@ -176,7 +180,7 @@ class TestMySQLDriverErrorHandling:
         mock_cursor.fetchone.return_value = (
             1,
             3,  # max_attempts
-            300,  # visibility_timeout
+            _LOCKED_UNTIL,
             "test_queue",
             b"payload",
         )  # current_attempt, max_attempts, queue_name, payload
@@ -251,13 +255,13 @@ class TestMySQLDriverConnection:
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
         mock_pool = AsyncMock()
         driver.pool = mock_pool
-        driver._receipt_handles = {b"handle": 123}
+        driver._receipt_handles.add("default", b"handle", (123, _LOCKED_UNTIL))
 
         await driver.disconnect()
 
         mock_pool.close.assert_called_once()
         assert driver.pool is None
-        assert driver._receipt_handles == {}
+        assert not driver._receipt_handles
 
     @mark.asyncio
     async def test_disconnect_handles_none_pool(self) -> None:
@@ -402,15 +406,14 @@ class TestMySQLDriverEnqueueDequeue:
         mock_cursor.fetchone.return_value = (
             123,  # id
             b"task_payload",  # payload
-            "test_queue",  # queue_name
-            1,  # current_attempt
-            3,  # max_attempts
+            _LOCKED_UNTIL,
         )
 
         result = await driver.dequeue("test_queue", poll_seconds=0)
 
         assert result == b"task_payload"
-        assert driver._receipt_handles[b"task_payload"] == 123
+        assert result is not None
+        assert driver._receipt_handles.get("test_queue", result) == (123, _LOCKED_UNTIL)
         mock_conn.commit.assert_called_once()
 
     @mark.asyncio
@@ -469,9 +472,7 @@ class TestMySQLDriverEnqueueDequeue:
             (
                 123,  # id
                 b"task_payload",  # payload
-                "test_queue",  # queue_name
-                1,  # current_attempt
-                3,  # max_attempts
+                _LOCKED_UNTIL,
             ),
         ]
 
@@ -495,7 +496,7 @@ class TestMySQLDriverEnqueueDequeue:
     async def test_ack_deletes_completed_task(self) -> None:
         """Test ack() deletes task when keep_completed_tasks=False."""
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
         mock_pool = AsyncMock()
         mock_conn = AsyncMock()
         mock_cursor = AsyncMock()
@@ -519,9 +520,9 @@ class TestMySQLDriverEnqueueDequeue:
         mock_cursor.execute.assert_called_once()
         args = mock_cursor.execute.call_args[0]
         assert "DELETE FROM task_queue" in args[0]
-        assert args[1] == (123,)  # task_id
+        assert args[1] == (123, _LOCKED_UNTIL)
         mock_conn.commit.assert_called_once()
-        assert b"receipt_handle" not in driver._receipt_handles
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
     async def test_ack_marks_completed_when_keep_tasks_true(self) -> None:
@@ -529,7 +530,7 @@ class TestMySQLDriverEnqueueDequeue:
         driver = MySQLDriver(
             dsn="mysql://user:pass@localhost:3306/dbname", keep_completed_tasks=True
         )
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
         mock_pool = AsyncMock()
         mock_conn = AsyncMock()
         mock_cursor = AsyncMock()
@@ -556,7 +557,7 @@ class TestMySQLDriverEnqueueDequeue:
         mock_cursor.execute.assert_called_once()
         args = mock_cursor.execute.call_args[0]
         assert "UPDATE task_queue SET status = 'completed'" in args[0]
-        assert args[1] == (123,)  # task_id
+        assert args[1] == (123, _LOCKED_UNTIL)
 
     @mark.asyncio
     async def test_ack_ignores_unknown_receipt_handle(self) -> None:
@@ -573,7 +574,7 @@ class TestMySQLDriverEnqueueDequeue:
         """Test that ack() raises when connection fails."""
         mock_create_pool.side_effect = Exception("Connection failed")
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
 
         with raises(Exception, match="Connection failed"):
             await driver.ack("test_queue", b"receipt_handle")
@@ -582,7 +583,7 @@ class TestMySQLDriverEnqueueDequeue:
     async def test_nack_retries_task(self) -> None:
         """Test nack() retries task when attempts < max_attempts."""
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
         mock_pool = AsyncMock()
         mock_conn = AsyncMock()
         mock_cursor = AsyncMock()
@@ -613,13 +614,13 @@ class TestMySQLDriverEnqueueDequeue:
         # Should execute SELECT then UPDATE for retry
         assert mock_cursor.execute.call_count == 2
         mock_conn.commit.assert_called_once()
-        assert b"receipt_handle" not in driver._receipt_handles
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
     async def test_nack_moves_to_dead_letter_when_max_attempts_reached(self) -> None:
         """Test nack() moves task to dead letter queue when max attempts reached."""
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
         mock_pool = AsyncMock()
         mock_conn = AsyncMock()
         mock_cursor = AsyncMock()
@@ -650,7 +651,7 @@ class TestMySQLDriverEnqueueDequeue:
         # Should execute SELECT, INSERT to dead_letter, DELETE from queue
         assert mock_cursor.execute.call_count == 3
         mock_conn.commit.assert_called_once()
-        assert b"receipt_handle" not in driver._receipt_handles
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
     async def test_nack_ignores_unknown_receipt_handle(self) -> None:
@@ -667,7 +668,7 @@ class TestMySQLDriverEnqueueDequeue:
         """Test that nack() raises when connection fails."""
         mock_create_pool.side_effect = Exception("Connection failed")
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
 
         with raises(Exception, match="Connection failed"):
             await driver.nack("test_queue", b"receipt_handle")
@@ -676,7 +677,7 @@ class TestMySQLDriverEnqueueDequeue:
     async def test_mark_failed_moves_to_dead_letter(self) -> None:
         """Test mark_failed() moves task to dead letter queue."""
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
         mock_pool = AsyncMock()
         mock_conn = AsyncMock()
         mock_cursor = AsyncMock()
@@ -706,7 +707,7 @@ class TestMySQLDriverEnqueueDequeue:
         # Should execute SELECT, INSERT to dead_letter, DELETE from queue
         assert mock_cursor.execute.call_count == 3
         mock_conn.commit.assert_called_once()
-        assert b"receipt_handle" not in driver._receipt_handles
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
     async def test_mark_failed_ignores_unknown_receipt_handle(self) -> None:
@@ -723,7 +724,7 @@ class TestMySQLDriverEnqueueDequeue:
         """Test that mark_failed() raises when connection fails."""
         mock_create_pool.side_effect = Exception("Connection failed")
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
-        driver._receipt_handles = {b"receipt_handle": 123}
+        driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
 
         with raises(Exception, match="Connection failed"):
             await driver.mark_failed("test_queue", b"receipt_handle")
@@ -885,87 +886,45 @@ class TestMySQLDriverStatsAndManagement:
 
 @mark.unit
 class TestMySQLDriverDSNParsing:
-    """Test MySQLDriver DSN parsing methods."""
+    def test_url_decodes_credentials_and_supports_ipv6(self) -> None:
+        kwargs = mysql_connection_kwargs("mysql://user%40example:pass%3Aword@[::1]:3307/my_db")
+        assert kwargs == {
+            "user": "user@example",
+            "password": "pass:word",
+            "host": "::1",
+            "port": 3307,
+            "db": "my_db",
+        }
 
-    def test_parse_host_with_full_dsn(self) -> None:
-        """Test _parse_host() with full DSN."""
-        driver = MySQLDriver(dsn="mysql://user:pass@myhost:3307/dbname")
-        assert driver._parse_host() == "myhost"
+    def test_local_url_defaults(self) -> None:
+        kwargs = mysql_connection_kwargs("mysql://localhost")
+        assert kwargs == {
+            "user": "root",
+            "password": "",
+            "host": "localhost",
+            "port": 3306,
+            "db": "test_db",
+        }
 
-    def test_parse_host_without_port(self) -> None:
-        """Test _parse_host() without port in DSN."""
-        driver = MySQLDriver(dsn="mysql://user:pass@myhost/dbname")
-        assert driver._parse_host() == "myhost"
+    def test_remote_url_verifies_server_identity(self) -> None:
+        import ssl
 
-    def test_parse_host_default(self) -> None:
-        """Test _parse_host() returns default when no host in DSN."""
-        driver = MySQLDriver(dsn="mysql://user:pass@")
-        assert driver._parse_host() == ""
+        context = mysql_connection_kwargs("mysql://user@db.example.test/db")["ssl"]
+        assert context.verify_mode == ssl.CERT_REQUIRED
+        assert context.check_hostname
 
-    def test_parse_host_fallback(self) -> None:
-        """Test _parse_host() fallback to localhost."""
-        driver = MySQLDriver(dsn="invalid_dsn")
-        assert driver._parse_host() == "localhost"
-
-    def test_parse_port_with_full_dsn(self) -> None:
-        """Test _parse_port() with port in DSN."""
-        driver = MySQLDriver(dsn="mysql://user:pass@myhost:3307/dbname")
-        assert driver._parse_port() == 3307
-
-    def test_parse_port_default(self) -> None:
-        """Test _parse_port() returns default when no port in DSN."""
-        driver = MySQLDriver(dsn="mysql://user:pass@myhost/dbname")
-        assert driver._parse_port() == 3306
-
-    def test_parse_port_fallback(self) -> None:
-        """Test _parse_port() fallback to 3306."""
-        driver = MySQLDriver(dsn="invalid_dsn")
-        assert driver._parse_port() == 3306
-
-    def test_parse_user_with_password(self) -> None:
-        """Test _parse_user() with password in DSN."""
-        driver = MySQLDriver(dsn="mysql://myuser:mypass@localhost/db")
-        assert driver._parse_user() == "myuser"
-
-    def test_parse_user_without_password(self) -> None:
-        """Test _parse_user() without password in DSN."""
-        driver = MySQLDriver(dsn="mysql://myuser@localhost/db")
-        assert driver._parse_user() == "myuser"
-
-    def test_parse_user_default(self) -> None:
-        """Test _parse_user() returns default when no user in DSN."""
-        driver = MySQLDriver(dsn="invalid_dsn")
-        assert driver._parse_user() == "root"
-
-    def test_parse_password_with_password(self) -> None:
-        """Test _parse_password() with password in DSN."""
-        driver = MySQLDriver(dsn="mysql://user:mypassword@localhost/db")
-        assert driver._parse_password() == "mypassword"
-
-    def test_parse_password_empty(self) -> None:
-        """Test _parse_password() returns empty when no password in DSN."""
-        driver = MySQLDriver(dsn="mysql://user@localhost/db")
-        assert driver._parse_password() == ""
-
-    def test_parse_password_default(self) -> None:
-        """Test _parse_password() returns empty by default."""
-        driver = MySQLDriver(dsn="invalid_dsn")
-        assert driver._parse_password() == ""
-
-    def test_parse_database_with_query_params(self) -> None:
-        """Test _parse_database() with query parameters in DSN."""
-        driver = MySQLDriver(dsn="mysql://user:pass@localhost/mydb?charset=utf8")
-        assert driver._parse_database() == "mydb"
-
-    def test_parse_database_without_params(self) -> None:
-        """Test _parse_database() without query parameters."""
-        driver = MySQLDriver(dsn="mysql://user:pass@localhost/mydb")
-        assert driver._parse_database() == "mydb"
-
-    def test_parse_database_default(self) -> None:
-        """Test _parse_database() returns default when no database in DSN."""
-        driver = MySQLDriver(dsn="mysql://user:pass@localhost")
-        assert driver._parse_database() == "test_db"
+    @mark.parametrize(
+        "dsn",
+        [
+            "user:pass@localhost/db",
+            "mysql://localhost:bad/db",
+            "mysql://localhost/db?ssl_mode=prefer",
+            "mysql://localhost/db?ssl_mode=disable&ssl_ca=unused",
+        ],
+    )
+    def test_invalid_connection_options_are_rejected(self, dsn: str) -> None:
+        with raises(ValueError):
+            mysql_connection_kwargs(dsn)
 
 
 @mark.unit

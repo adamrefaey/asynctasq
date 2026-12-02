@@ -364,7 +364,7 @@ class TestOrmHookEdgeCases:
         """Test importing model class from deeply nested module path."""
         hook = SqlalchemyOrmHook()
         # This will fail to import (doesn't exist) but tests the path parsing
-        with raises(ModuleNotFoundError):
+        with raises(ValueError, match="ORM model is unavailable"):
             hook._import_model_class("nonexistent.deeply.nested.Module.Class")
 
     def test_encode_with_composite_pk_tuple(self) -> None:
@@ -412,12 +412,11 @@ class TestOrmHookEdgeCases:
         assert path == "test_module.MockSQLAlchemyModel"
 
     @mark.asyncio
-    async def test_sqlalchemy_import_model_class_success(self) -> None:
+    async def test_sqlalchemy_rejects_loaded_non_model_class(self) -> None:
         """Test successful model class import."""
         hook = SqlalchemyOrmHook()
-        # Import a real class path
-        cls = hook._import_model_class("asynctasq.serializers.hooks.orm.SqlalchemyOrmHook")
-        assert cls is SqlalchemyOrmHook
+        with raises(ValueError, match="Model class does not match the ORM reference"):
+            hook._import_model_class("asynctasq.serializers.hooks.orm.SqlalchemyOrmHook")
 
     def test_django_hook_can_encode_django_model_instance(self) -> None:
         """Test Django hook identifies Django models correctly."""

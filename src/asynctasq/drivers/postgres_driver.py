@@ -1,9 +1,12 @@
 import asyncio
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from asyncpg import Pool, create_pool
 
+from ._receipts import DeliveryReceipts
+from ._sql import database_row_id, postgres_connection_kwargs, validate_table_name
 from .base_driver import BaseDriver
 from .retry_utils import RetryStrategy, calculate_retry_delay
 
@@ -33,7 +36,7 @@ class PostgresDriver(BaseDriver):
         - asyncpg library
     """
 
-    dsn: str = "postgresql://user:pass@localhost/dbname"
+    dsn: str = field(default="postgresql://user:pass@localhost/dbname", repr=False)
     queue_table: str = "task_queue"
     dead_letter_table: str = "dead_letter_queue"
     retry_strategy: RetryStrategy = "exponential"
@@ -43,15 +46,22 @@ class PostgresDriver(BaseDriver):
     keep_completed_tasks: bool = False
     warmup_connections: int = 0
     pool: Pool | None = field(default=None, init=False, repr=False)
-    _receipt_handles: dict[bytes, int] = field(default_factory=dict, init=False, repr=False)
+    _receipt_handles: DeliveryReceipts[tuple[int, datetime]] = field(
+        default_factory=DeliveryReceipts, init=False, repr=False
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("queue_table", "dead_letter_table"):
+            value = validate_table_name(value)
+        super().__setattr__(name, value)
 
     async def connect(self) -> None:
         """Initialize asyncpg connection pool with configurable size."""
         if self.pool is None:
             self.pool = await create_pool(
-                dsn=self.dsn,
                 min_size=self.min_pool_size,
                 max_size=self.max_pool_size,
+                **postgres_connection_kwargs(self.dsn),
             )
 
             # Pre-establish connections to avoid cold-start latency
@@ -114,17 +124,8 @@ class PostgresDriver(BaseDriver):
 
             # Add visibility_timeout_seconds column if it doesn't exist (migration)
             await conn.execute(f"""
-                DO $$
-                BEGIN
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_name = '{self.queue_table}'
-                        AND column_name = 'visibility_timeout_seconds'
-                    ) THEN
-                        ALTER TABLE {self.queue_table}
-                        ADD COLUMN visibility_timeout_seconds INTEGER NOT NULL DEFAULT 3600;
-                    END IF;
-                END $$;
+                ALTER TABLE {self.queue_table}
+                ADD COLUMN IF NOT EXISTS visibility_timeout_seconds INTEGER NOT NULL DEFAULT 3600
             """)
 
             # Create index for efficient queue lookup
@@ -200,7 +201,7 @@ class PostgresDriver(BaseDriver):
             - Sets visibility timeout (locked_until) to prevent duplicate processing
             - Implements polling with 200ms interval if poll_seconds > 0
             - Auto-recovers stuck tasks (locked_until expired)
-            - Stores task_data -> task_id mapping for ack/nack operations
+            - Tracks the row and its visibility lease for ack/nack operations
         """
         if self.pool is None:
             await self.connect()
@@ -211,12 +212,11 @@ class PostgresDriver(BaseDriver):
             loop = asyncio.get_running_loop()
             deadline = loop.time() + poll_seconds
 
-        while True:
-            # Select and lock a task that's ready to process
-            # Includes: 1) pending tasks that are ready and not locked
-            #           2) processing tasks with expired locks (stuck/crashed workers)
-            query = f"""
-                SELECT id, payload, visibility_timeout_seconds FROM {self.queue_table}
+        # Claim and return one row in a single statement. A redelivery after an expired
+        # lease keeps the same attempt count as the original claim.
+        query = f"""
+            WITH ready AS (
+                SELECT id FROM {self.queue_table}
                 WHERE queue_name = $1
                   AND (
                     (status = 'pending' AND available_at <= NOW() AND (locked_until IS NULL OR locked_until < NOW()))
@@ -225,38 +225,21 @@ class PostgresDriver(BaseDriver):
                 ORDER BY created_at
                 LIMIT 1
                 FOR UPDATE SKIP LOCKED
-            """
-
-            async with self.pool.acquire() as conn:
-                async with conn.transaction():
-                    row = await conn.fetchrow(query, queue_name)
-
-                    if row:
-                        task_id = row["id"]
-                        task_data = bytes(row["payload"])
-                        visibility_timeout_seconds = row["visibility_timeout_seconds"]
-
-                        # Update status and set visibility timeout using the per-task value
-                        # Increment current_attempt ONLY if status was 'pending' (new attempt)
-                        # If status was 'processing', it's a retry of a stuck task (don't increment again)
-                        await conn.execute(
-                            f"""
-                            UPDATE {self.queue_table}
-                            SET status = 'processing',
-                                current_attempt = CASE WHEN status = 'pending' THEN current_attempt + 1 ELSE current_attempt END,
-                                locked_until = NOW() + $1 * INTERVAL '1 second',
-                                updated_at = NOW()
-                            WHERE id = $2
-                            """,
-                            visibility_timeout_seconds,
-                            task_id,
-                        )
-
-                        # Store mapping from task_data to task_id for ack/nack
-                        # Note: Uses task_data as key (matching SQS/RabbitMQ pattern)
-                        self._receipt_handles[task_data] = task_id
-
-                        return task_data
+            )
+            UPDATE {self.queue_table} AS task
+            SET status = 'processing',
+                current_attempt = task.current_attempt + CASE WHEN task.status = 'pending' THEN 1 ELSE 0 END,
+                locked_until = NOW() + task.visibility_timeout_seconds * INTERVAL '1 second',
+                updated_at = NOW()
+            FROM ready WHERE task.id = ready.id
+            RETURNING task.id, task.payload, task.locked_until
+        """
+        while True:
+            row = await self.pool.fetchrow(query, queue_name)
+            if row is not None:
+                return self._receipt_handles.add(
+                    queue_name, bytes(row["payload"]), (row["id"], row["locked_until"])
+                )
 
             # No task found - check if we should poll
             if poll_seconds == 0:
@@ -276,8 +259,8 @@ class PostgresDriver(BaseDriver):
         """Acknowledge successful processing and mark task as completed.
 
         Args:
-            queue_name: Name of the queue (unused but required by protocol)
-            receipt_handle: Receipt handle from dequeue (UUID bytes)
+            queue_name: Name of the queue
+            receipt_handle: Unmodified bytes object returned by dequeue
 
         Implementation:
             If keep_completed_tasks is True: Updates status to 'completed' to maintain task history.
@@ -287,26 +270,29 @@ class PostgresDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        task_id = self._receipt_handles.get(receipt_handle)
-        if task_id:
+        receipt = self._receipt_handles.get(queue_name, receipt_handle)
+        if receipt is not None:
             if self.keep_completed_tasks:
                 await self.pool.execute(
-                    f"UPDATE {self.queue_table} SET status = 'completed', updated_at = NOW() WHERE id = $1",
-                    task_id,
+                    f"""
+                    UPDATE {self.queue_table} SET status = 'completed', updated_at = NOW()
+                    WHERE id = $1 AND locked_until = $2 AND status = 'processing'
+                    """,
+                    *receipt,
                 )
             else:
                 await self.pool.execute(
-                    f"DELETE FROM {self.queue_table} WHERE id = $1",
-                    task_id,
+                    f"DELETE FROM {self.queue_table} WHERE id = $1 AND locked_until = $2 AND status = 'processing'",
+                    *receipt,
                 )
-            self._receipt_handles.pop(receipt_handle, None)
+            self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def nack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Reject task for retry or move to dead letter queue.
 
         Args:
-            queue_name: Name of the queue (unused but required by protocol)
-            receipt_handle: Receipt handle from dequeue (UUID bytes)
+            queue_name: Name of the queue
+            receipt_handle: Unmodified bytes object returned by dequeue
 
         Implementation:
             - Checks current_attempt (already incremented by dequeue)
@@ -326,16 +312,21 @@ class PostgresDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        task_id = self._receipt_handles.get(receipt_handle)
-        if not task_id:
+        receipt = self._receipt_handles.get(queue_name, receipt_handle)
+        if receipt is None:
             return
+        task_id, locked_until = receipt
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 # Get current attempt (do not pre-increment for the decision)
                 row = await conn.fetchrow(
-                    f"SELECT current_attempt, max_attempts, queue_name, payload FROM {self.queue_table} WHERE id = $1",
+                    f"""
+                    SELECT current_attempt, max_attempts, queue_name, payload FROM {self.queue_table}
+                    WHERE id = $1 AND locked_until = $2 AND status = 'processing' FOR UPDATE
+                    """,
                     task_id,
+                    locked_until,
                 )
 
                 if row:
@@ -376,14 +367,14 @@ class PostgresDriver(BaseDriver):
                         )
                         await conn.execute(f"DELETE FROM {self.queue_table} WHERE id = $1", task_id)
 
-        self._receipt_handles.pop(receipt_handle, None)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def mark_failed(self, queue_name: str, receipt_handle: bytes) -> None:
         """Mark task as permanently failed (move to dead letter queue).
 
         Args:
             queue_name: Name of the queue
-            receipt_handle: Receipt handle from dequeue (UUID bytes)
+            receipt_handle: Unmodified bytes object returned by dequeue
 
         Implementation:
             Moves task to dead_letter_queue and removes from main queue.
@@ -393,16 +384,21 @@ class PostgresDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        task_id = self._receipt_handles.get(receipt_handle)
-        if not task_id:
+        receipt = self._receipt_handles.get(queue_name, receipt_handle)
+        if receipt is None:
             return
+        task_id, locked_until = receipt
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 # Get task data
                 row = await conn.fetchrow(
-                    f"SELECT queue_name, payload, current_attempt FROM {self.queue_table} WHERE id = $1",
+                    f"""
+                    SELECT queue_name, payload, current_attempt FROM {self.queue_table}
+                    WHERE id = $1 AND locked_until = $2 AND status = 'processing' FOR UPDATE
+                    """,
                     task_id,
+                    locked_until,
                 )
 
                 if row:
@@ -420,7 +416,7 @@ class PostgresDriver(BaseDriver):
                     # Delete from main queue
                     await conn.execute(f"DELETE FROM {self.queue_table} WHERE id = $1", task_id)
 
-        self._receipt_handles.pop(receipt_handle, None)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def get_queue_size(
         self, queue_name: str, include_delayed: bool, include_in_flight: bool
@@ -614,13 +610,16 @@ class PostgresDriver(BaseDriver):
         Returns:
             Raw payload bytes or None if not found
         """
+        row_id = database_row_id(task_id)
+        if row_id is None:
+            return None
         if self.pool is None:
             await self.connect()
             assert self.pool is not None
 
         q = f"SELECT payload FROM {self.queue_table} WHERE id = $1"
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(q, int(task_id))
+            row = await conn.fetchrow(q, row_id)
             if not row:
                 return None
 
@@ -631,17 +630,20 @@ class PostgresDriver(BaseDriver):
 
         Returns True if retried, False if not found.
         """
+        row_id = database_row_id(task_id)
+        if row_id is None:
+            return False
         if self.pool is None:
             await self.connect()
             assert self.pool is not None
 
-        sel = f"SELECT queue_name, payload, current_attempt FROM {self.dead_letter_table} WHERE id = $1"
+        sel = f"SELECT queue_name, payload, current_attempt FROM {self.dead_letter_table} WHERE id = $1 FOR UPDATE"
         ins = f"INSERT INTO {self.queue_table} (queue_name, payload, available_at, status, current_attempt, max_attempts, created_at) VALUES ($1, $2, NOW(), 'pending', $3, $4, NOW())"
         del_q = f"DELETE FROM {self.dead_letter_table} WHERE id = $1"
 
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                row = await conn.fetchrow(sel, task_id)
+                row = await conn.fetchrow(sel, row_id)
                 if not row:
                     return False
                 # Defensive extraction
@@ -669,11 +671,14 @@ class PostgresDriver(BaseDriver):
                     current_attempt,
                     config.task_defaults.max_attempts,
                 )
-                await conn.execute(del_q, task_id)
+                await conn.execute(del_q, row_id)
                 return True
 
     async def delete_task(self, task_id: str) -> bool:
         """Delete a task from queue or dead-letter tables. Returns True if deleted."""
+        row_id = database_row_id(task_id)
+        if row_id is None:
+            return False
         if self.pool is None:
             await self.connect()
             assert self.pool is not None
@@ -682,10 +687,10 @@ class PostgresDriver(BaseDriver):
         del_dlq = f"DELETE FROM {self.dead_letter_table} WHERE id = $1 RETURNING id"
 
         async with self.pool.acquire() as conn:
-            row = await conn.fetchrow(del_q, task_id)
+            row = await conn.fetchrow(del_q, row_id)
             if row:
                 return True
-            row2 = await conn.fetchrow(del_dlq, task_id)
+            row2 = await conn.fetchrow(del_dlq, row_id)
             return bool(row2)
 
     async def get_worker_stats(self) -> list[dict[str, Any]]:

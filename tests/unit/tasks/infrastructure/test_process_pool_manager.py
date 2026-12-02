@@ -590,12 +590,15 @@ class TestProcessPoolManagerEdgeCases:
 
     @pytest.mark.asyncio
     async def test_get_cpu_count_fallback(self) -> None:
-        """Test _get_cpu_count handles os.cpu_count returning None."""
+        """Use the fallback when the OS does not report a CPU count."""
         from unittest.mock import patch
 
         manager = ProcessPoolManager()
 
-        with patch("os.cpu_count", return_value=None):
+        with (
+            patch("os.cpu_count", return_value=None),
+            patch("os.process_cpu_count", return_value=None, create=True),
+        ):
             cpu_count = manager._get_cpu_count()
             assert cpu_count == 4  # Fallback value
 

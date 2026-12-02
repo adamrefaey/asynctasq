@@ -91,6 +91,14 @@ class SqlalchemyOrmHook(BaseOrmHook):
             # Composite primary key - return tuple
             return tuple(getattr(obj, col.name) for col in pk_columns)
 
+    def is_model_class(self, model_class: type) -> bool:
+        if not SQLALCHEMY_AVAILABLE:
+            return False
+        from sqlalchemy import inspect as sqlalchemy_inspect
+        from sqlalchemy.orm import Mapper
+
+        return isinstance(sqlalchemy_inspect(model_class, raiseerr=False), Mapper)
+
     async def _fetch_model(self, model_class: type, pk: Any) -> Any:
         """Fetch SQLAlchemy model from database using session factory.
 

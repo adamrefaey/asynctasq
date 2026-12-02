@@ -3,6 +3,7 @@
 from typing import Literal
 
 RetryStrategy = Literal["fixed", "exponential"]
+_MAX_EXPONENTIAL_DELAY_SECONDS = 24 * 60 * 60
 
 
 def calculate_retry_delay(
@@ -34,7 +35,7 @@ def calculate_retry_delay(
     if retry_strategy == "fixed":
         return base_delay_seconds
     elif retry_strategy == "exponential":
-        # Exponential backoff: base * 2^(attempt-1)
-        return base_delay_seconds * (2 ** (current_attempt - 1))
+        exponent = min(max(0, current_attempt - 1), _MAX_EXPONENTIAL_DELAY_SECONDS.bit_length())
+        return min(base_delay_seconds * (2**exponent), _MAX_EXPONENTIAL_DELAY_SECONDS)
     else:
         raise ValueError(f"Invalid retry strategy: {retry_strategy}")

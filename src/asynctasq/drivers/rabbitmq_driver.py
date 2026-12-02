@@ -1,8 +1,10 @@
 import asyncio
 from dataclasses import dataclass, field
+from math import isfinite
 import struct
 from time import time as current_time
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import aio_pika
 from aio_pika.abc import (
@@ -15,6 +17,7 @@ from aio_pika.abc import (
 from aio_pika.exceptions import AMQPConnectionError as AioPikaConnectionError
 import aiormq.exceptions as _aiormq_excs
 
+from ._receipts import DeliveryReceipts
 from .base_driver import BaseDriver
 
 
@@ -72,10 +75,10 @@ class RabbitMQDriver(BaseDriver):
         - No plugins required for delayed messages
     """
 
-    url: str = "amqp://guest:guest@localhost:5672/"
+    url: str = field(default="amqp://guest:guest@localhost:5672/", repr=False)
     exchange_name: str = "asynctasq"
     prefetch_count: int = 1
-    management_url: str | None = None  # Optional: http://guest:guest@localhost:15672
+    management_url: str | None = field(default=None, repr=False)
     keep_completed_tasks: bool = False
     delayed_task_interval: float = 1.0  # Interval for background delayed task processing
     connection: AbstractRobustConnection | None = field(default=None, init=False, repr=False)
@@ -86,8 +89,8 @@ class RabbitMQDriver(BaseDriver):
         default_factory=dict, init=False, repr=False
     )
     _delayed_exchange: AbstractExchange | None = field(default=None, init=False, repr=False)
-    _receipt_handles: dict[bytes, AbstractIncomingMessage] = field(
-        default_factory=dict, init=False, repr=False
+    _receipt_handles: DeliveryReceipts[AbstractIncomingMessage] = field(
+        default_factory=DeliveryReceipts, init=False, repr=False
     )
     _in_flight_per_queue: dict[str, int] = field(default_factory=dict, init=False, repr=False)
     _delayed_task_locks: dict[str, asyncio.Lock] = field(
@@ -112,6 +115,12 @@ class RabbitMQDriver(BaseDriver):
         if self.connection is not None:
             return
 
+        url = urlsplit(self.url)
+        if url.scheme == "amqps" and any(
+            value != "0"
+            for value in parse_qs(url.query, keep_blank_values=True).get("no_verify_ssl", [])
+        ):
+            raise ValueError("amqps URLs require certificate and hostname verification")
         connection = await aio_pika.connect_robust(self.url)
         self.connection = connection
         channel = await connection.channel()
@@ -179,6 +188,9 @@ class RabbitMQDriver(BaseDriver):
             - Caches queue for subsequent operations
             - Auto-connects if channel not initialized
         """
+        if not queue_name.isprintable() or queue_name.endswith(("_delayed", "_completed")):
+            raise ValueError("Invalid RabbitMQ queue name or reserved queue suffix")
+
         # Check if we need to reconnect (clears cache)
         if self.channel is None:
             await self.connect()
@@ -412,7 +424,7 @@ class RabbitMQDriver(BaseDriver):
               - Manual loop with 100ms poll interval
               - Checks deadline on each iteration
               - Returns None when deadline exceeded
-            - Stores message in _receipt_handles dict (key=task_data, value=message)
+            - Stores message in _receipt_handles dict keyed by queue name and task data
               for subsequent ack/nack operations
             - Returns task_data bytes (not the message object)
             - Delayed tasks appear when background processor moves them from delayed queue
@@ -439,8 +451,7 @@ class RabbitMQDriver(BaseDriver):
                 return None
 
             # Store message for ack/nack
-            task_data = message.body
-            self._receipt_handles[task_data] = message
+            task_data = self._receipt_handles.add(queue_name, message.body, message)
             # Track in-flight message for this queue
             self._in_flight_per_queue[queue_name] = self._in_flight_per_queue.get(queue_name, 0) + 1
             return task_data
@@ -455,8 +466,7 @@ class RabbitMQDriver(BaseDriver):
             message = await queue.get(fail=False)
             if message is not None:
                 # Store message for ack/nack
-                task_data = message.body
-                self._receipt_handles[task_data] = message
+                task_data = self._receipt_handles.add(queue_name, message.body, message)
                 # Track in-flight message for this queue
                 self._in_flight_per_queue[queue_name] = (
                     self._in_flight_per_queue.get(queue_name, 0) + 1
@@ -485,7 +495,7 @@ class RabbitMQDriver(BaseDriver):
             - Idempotent: safe to call multiple times (no-op if handle not found)
             - Prevents duplicate processing by removing message from queue
         """
-        message = self._receipt_handles.get(receipt_handle)
+        message = self._receipt_handles.get(queue_name, receipt_handle)
 
         if message is not None:
             # Optionally keep completed tasks for history
@@ -503,7 +513,7 @@ class RabbitMQDriver(BaseDriver):
                     )
 
             await message.ack()
-            self._receipt_handles.pop(receipt_handle, None)
+            self._receipt_handles.discard(queue_name, receipt_handle)
             # Decrement in-flight counter
             if queue_name in self._in_flight_per_queue:
                 self._in_flight_per_queue[queue_name] = max(
@@ -543,7 +553,7 @@ class RabbitMQDriver(BaseDriver):
         """Reject task and re-queue for immediate retry.
 
         Args:
-            queue_name: Name of the queue (unused but required by protocol)
+            queue_name: Name of the queue
             receipt_handle: Task data bytes from dequeue (used as key in _receipt_handles)
 
         Implementation:
@@ -554,12 +564,12 @@ class RabbitMQDriver(BaseDriver):
             - Prevents nack-after-ack bugs by only requeuing if message exists
             - Message is requeued at front of queue for immediate retry
         """
-        message = self._receipt_handles.get(receipt_handle)
+        message = self._receipt_handles.get(queue_name, receipt_handle)
 
         if message is not None:
             # Reject and requeue
             await message.nack(requeue=True)
-            self._receipt_handles.pop(receipt_handle, None)
+            self._receipt_handles.discard(queue_name, receipt_handle)
             # Decrement in-flight counter
             if queue_name in self._in_flight_per_queue:
                 self._in_flight_per_queue[queue_name] = max(
@@ -586,12 +596,12 @@ class RabbitMQDriver(BaseDriver):
             For proper failed task tracking, configure a dead-letter exchange in RabbitMQ.
             This method simply acknowledges the message to remove it from the queue.
         """
-        message = self._receipt_handles.get(receipt_handle)
+        message = self._receipt_handles.get(queue_name, receipt_handle)
 
         if message is not None:
             # Acknowledge (remove from queue without requeue)
             await message.ack()
-            self._receipt_handles.pop(receipt_handle, None)
+            self._receipt_handles.discard(queue_name, receipt_handle)
             # Decrement in-flight counter
             if queue_name in self._in_flight_per_queue:
                 self._in_flight_per_queue[queue_name] = max(
@@ -721,13 +731,16 @@ class RabbitMQDriver(BaseDriver):
                 break
 
             # Extract ready_at timestamp (first 8 bytes)
-            if len(message.body) < 8:
+            if len(message.body) <= 8:
                 # Malformed message, ack to remove
                 await message.ack()
                 continue
 
             ready_at = struct.unpack("d", message.body[:8])[0]
             task_data = message.body[8:]
+            if not isfinite(ready_at):
+                await message.ack()
+                continue
 
             # Check if ready
             if now >= ready_at:

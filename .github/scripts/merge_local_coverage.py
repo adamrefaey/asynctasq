@@ -12,7 +12,10 @@ which lines are covered in each source file across all reports, avoiding double-
 from collections import defaultdict
 from pathlib import Path
 import sys
-from xml.etree import ElementTree as ET
+from xml.etree.ElementTree import ParseError
+
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 
 def main(argv):
@@ -34,9 +37,11 @@ def main(argv):
 
     for coverage_file in coverage_files:
         try:
-            tree = ET.parse(coverage_file)
+            if coverage_file.is_symlink() or coverage_file.stat().st_size > 10 * 1024 * 1024:
+                continue
+            tree = ET.parse(coverage_file, forbid_dtd=True)
             root = tree.getroot()
-        except Exception:
+        except (OSError, ParseError, DefusedXmlException):
             continue
 
         # Navigate through packages/classes to find all lines

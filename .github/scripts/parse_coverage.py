@@ -7,12 +7,13 @@ Cobertura attributes, and a fallback that counts <line hits="..."> elements.
 
 from pathlib import Path
 import sys
-from xml.etree import ElementTree as ET
+
+from defusedxml import ElementTree as ET
 
 
 def parse_coverage(path: Path) -> str:
     try:
-        tree = ET.parse(path)
+        tree = ET.parse(path, forbid_dtd=True)
         root = tree.getroot()
 
         # 1) Try coverage.py / generic: root attribute 'line-rate'

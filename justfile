@@ -21,14 +21,15 @@ lint-fix:
 
 # Type check with Pyright
 typecheck:
-	uv run pyright
+	uv run --locked --all-extras python -m pyright
 
 # Run all checks (format, lint, typecheck)
 check: format lint-fix typecheck
     @echo "✅ All checks passed"
 
-# Run all CI checks locally (format, lint, typecheck, test)
-ci: check test
+# Run all CI checks locally against the locked dependencies
+ci: check
+	uv run --locked --all-extras python -m pytest -o addopts='' -q
 	@echo "✅ All CI checks passed!"
 
 # Run pre-commit on all files

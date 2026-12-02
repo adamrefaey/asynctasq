@@ -20,12 +20,14 @@ Note:
 """
 
 import asyncio
+from collections import Counter
 from collections.abc import AsyncGenerator
 from time import time
 
-from pytest import fixture, main, mark
+from pytest import fixture, main, mark, raises
 import pytest_asyncio
 from redis.asyncio import Redis
+from redis.exceptions import ResponseError
 
 from asynctasq.drivers.redis_driver import RedisDriver, maybe_await
 
@@ -344,6 +346,31 @@ class TestRedisDriverWithRealRedis:
         assert delayed_count == 0
 
     @mark.asyncio
+    async def test_concurrent_promotion_moves_each_due_message_once(
+        self, redis_driver: RedisDriver, redis_client: Redis
+    ) -> None:
+        queue = "concurrent-promotion"
+        pending = f"queue:{queue}"
+        delayed = f"{pending}:delayed"
+        now = time()
+        due = {f"task-{index}".encode(): now - 1 for index in range(150)}
+        await redis_client.zadd(delayed, {**due, b"future": now + 100})
+        other_worker = RedisDriver(url=REDIS_URL, db=TEST_DB)
+        await other_worker.connect()
+        try:
+            counts = await asyncio.gather(
+                redis_driver._process_delayed_tasks(queue),
+                other_worker._process_delayed_tasks(queue),
+            )
+            assert sorted(counts) == [22, 128]
+            assert Counter(await maybe_await(redis_client.lrange(pending, 0, -1))) == Counter(
+                due.keys()
+            )
+            assert await redis_client.zrange(delayed, 0, -1) == [b"future"]
+        finally:
+            await other_worker.disconnect()
+
+    @mark.asyncio
     async def test_dequeue_skips_not_ready_delayed_tasks(
         self, redis_driver: RedisDriver, redis_client: Redis
     ) -> None:
@@ -417,6 +444,26 @@ class TestRedisDriverWithRealRedis:
         all_tasks = await maybe_await(redis_client.lrange("queue:default", 0, -1))
         assert all_tasks[0] == task_data
         assert all_tasks[1] == b"task2"
+
+    @mark.asyncio
+    @mark.parametrize(("operation", "source"), [("nack", "processing"), ("retry_raw_task", "dead")])
+    async def test_requeue_preserves_task_when_destination_fails(
+        self, redis_driver: RedisDriver, redis_client: Redis, operation: str, source: str
+    ) -> None:
+        receipt = b"task"
+        source_key = f"queue:default:{source}"
+        await maybe_await(redis_client.lpush(source_key, receipt))
+        await redis_client.set("queue:default", "unexpected key type")
+        requeue = getattr(redis_driver, operation)
+
+        with raises(ResponseError, match="WRONGTYPE"):
+            await requeue("default", receipt)
+
+        assert await maybe_await(redis_client.lrange(source_key, 0, -1)) == [receipt]
+        await redis_client.delete("queue:default")
+        await requeue("default", receipt)
+        assert not await maybe_await(redis_client.lrange(source_key, 0, -1))
+        assert await redis_driver.dequeue("default") == receipt
 
     @mark.asyncio
     async def test_nack_after_ack_is_safe(
@@ -922,7 +969,7 @@ class TestRedisDriverAdditionalCoverage:
             receipt = await driver.dequeue("completedqueue")
             assert receipt is not None
 
-            # Ack the task
+            await driver.ack("completedqueue", receipt)
             await driver.ack("completedqueue", receipt)
 
             # Verify task added to completed list
@@ -932,6 +979,7 @@ class TestRedisDriverAdditionalCoverage:
             # Verify task in completed list is the same
             completed_task = await redis_client.lindex("queue:completedqueue:completed", 0)  # type: ignore[misc]
             assert completed_task == receipt
+            assert (await driver.get_queue_stats("completedqueue"))["completed_total"] == 1
         finally:
             await driver.disconnect()
             await redis_client.delete("queue:completedqueue:completed")
@@ -965,24 +1013,17 @@ class TestRedisDriverAdditionalCoverage:
     async def test_retry_raw_task_from_dead_letter(
         self, redis_driver: RedisDriver, redis_client: Redis
     ) -> None:
-        """Test retry_raw_task moves task from dead letter back to main queue."""
+        """Manual retries run ahead of other queued tasks."""
         queue_name = "retryqueue"
         task_data = b"task_to_retry"
+        dead_key = f"queue:{queue_name}:dead"
+        await redis_driver.enqueue(queue_name, b"already queued")
+        await maybe_await(redis_client.rpush(dead_key, task_data))
 
-        # Add task to dead letter queue
-        await redis_client.rpush(f"queue:{queue_name}:dead", task_data)  # type: ignore[misc]
-
-        # Retry task
-        result = await redis_driver.retry_raw_task(queue_name, task_data)
-        assert result is True
-
-        # Verify task moved to main queue
-        main_len = await redis_client.llen(f"queue:{queue_name}")  # type: ignore[misc]
-        assert main_len == 1
-
-        # Verify task removed from dead letter
-        dlq_len = await redis_client.llen(f"queue:{queue_name}:dead")  # type: ignore[misc]
-        assert dlq_len == 0
+        assert await redis_driver.retry_raw_task(queue_name, task_data)
+        assert await redis_driver.dequeue(queue_name) == task_data
+        assert await redis_driver.dequeue(queue_name) == b"already queued"
+        assert not await maybe_await(redis_client.llen(dead_key))
 
     @mark.asyncio
     async def test_retry_raw_task_not_found(self, redis_driver: RedisDriver) -> None:

@@ -1,11 +1,10 @@
 import asyncio
 from datetime import UTC, datetime
 import logging
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 import uuid
 
 from asynctasq.config import Config
-from asynctasq.drivers import DriverType
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.monitoring import EventRegistry, EventType, TaskEvent
 from asynctasq.serializers import BaseSerializer
@@ -37,13 +36,16 @@ class Dispatcher:
         driver: BaseDriver,
         serializer: BaseSerializer | None = None,
         event_emitter: None = None,
+        *,
+        config: Config | None = None,
     ) -> None:
         self.driver = driver
         self.serializer = serializer or MsgspecSerializer()
         # Dispatcher no longer stores an emitter instance; global emitters are used
         self.event_emitter = None
         self._driver_cache: dict[str, BaseDriver] = {}  # Cache for driver overrides
-        self._task_serializer = TaskSerializer(self.serializer)
+        self._config = config
+        self._task_serializer = TaskSerializer(self.serializer, config=config or Config.get())
 
     def _get_driver(self, task: "BaseTask") -> BaseDriver:
         """Get the appropriate driver for this task.
@@ -67,8 +69,7 @@ class Dispatcher:
             cache_key = driver
             if cache_key not in self._driver_cache:
                 logger.debug(f"Creating driver override '{driver}' for {task.__class__.__name__}")
-                config = Config.get()
-                config.driver = cast(DriverType, driver)
+                config = self._config or Config.get()
                 self._driver_cache[cache_key] = DriverFactory.create(driver, config)
             return self._driver_cache[cache_key]
 
@@ -111,10 +112,10 @@ class Dispatcher:
         # Get driver and serialize task
         driver = self._get_driver(task)
         driver_type = driver.__class__.__name__
-        serialized_task = self._task_serializer.serialize(task)
+        serialized_task = self._task_serializer.serialize(task, queue_name=target_queue)
 
         # Get visibility_timeout and max_attempts from task config or use defaults
-        config = Config.get()
+        config = self._config or Config.get()
         visibility_timeout = task.config.get("visibility_timeout", 3600)
         max_attempts = task.config.get("max_attempts", config.task_defaults.max_attempts)
 
@@ -181,7 +182,6 @@ def get_dispatcher(driver: str | BaseDriver | None = None) -> Dispatcher:
 
     # Create driver
     if isinstance(driver, str):
-        config.driver = cast(DriverType, driver)
         driver_instance = DriverFactory.create(driver, config)
     elif driver is None:
         driver_instance = DriverFactory.create(config.driver, config)

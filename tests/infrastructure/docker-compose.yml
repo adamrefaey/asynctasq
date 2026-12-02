@@ -1,23 +1,13 @@
 services:
-  localstack:
-    image: localstack/localstack:4.0
-    container_name: localstack-sqs
+  sqs:
+    image: ghcr.io/getmoto/motoserver:5.2.4@sha256:120b1589c6df7e35d2092935f6ff724486bb2c4189d0e36ce795baba1400ffd2
     ports:
-      - "127.0.0.1:4566:4566"
+      - "127.0.0.1:4566:5000"
     environment:
-      - SERVICES=sqs
-      - DEBUG=${DEBUG:-0}
-    volumes:
-      - "./localstack-init:/etc/localstack/init"
-    healthcheck:
-      test: ["CMD-SHELL", "awslocal sqs list-queues || exit 1"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-      start_period: 10s
+      MOTO_ACCOUNT_ID: "000000000000"
 
   redis:
-    image: redis:8.0-alpine
+    image: redis:8.12-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
     container_name: redis-test
     ports:
       - "127.0.0.1:6379:6379"
@@ -29,7 +19,7 @@ services:
       start_period: 5s
 
   postgres:
-    image: postgres:14-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     container_name: postgres-test
     ports:
       - "127.0.0.1:5432:5432"
@@ -38,7 +28,7 @@ services:
       - POSTGRES_PASSWORD=test
       - POSTGRES_DB=test_db
     volumes:
-      - "./postgres-init:/docker-entrypoint-initdb.d"
+      - "./postgres-init:/docker-entrypoint-initdb.d:ro"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U test"]
       interval: 5s
@@ -47,7 +37,7 @@ services:
       start_period: 10s
 
   mysql:
-    image: mysql:8.0
+    image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
     container_name: mysql-test
     ports:
       - "127.0.0.1:3306:3306"
@@ -57,8 +47,7 @@ services:
       - MYSQL_PASSWORD=test
       - MYSQL_DATABASE=test_db
     volumes:
-      - "./mysql-init:/docker-entrypoint-initdb.d"
-    command: --default-authentication-plugin=mysql_native_password
+      - "./mysql-init:/docker-entrypoint-initdb.d:ro"
     healthcheck:
       test:
         ["CMD", "mysql", "-h", "localhost", "-u", "test", "-ptest", "-e", "SELECT 1"]
@@ -68,14 +57,14 @@ services:
       start_period: 30s
 
   rabbitmq:
-    image: rabbitmq:3.12-management-alpine
+    image: rabbitmq:4.4-management-alpine@sha256:e65f02835cd4c3d2160e5b983e2212be11432b1b4b59602f466e07cec5431e94
     container_name: rabbitmq-test
     ports:
       - "127.0.0.1:5672:5672"
       - "127.0.0.1:15672:15672"
     environment:
-      - RABBITMQ_DEFAULT_USER=guest
-      - RABBITMQ_DEFAULT_PASS=guest
+      - RABBITMQ_DEFAULT_USER=test
+      - RABBITMQ_DEFAULT_PASS=test
     volumes:
       - "./rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro"
     healthcheck:

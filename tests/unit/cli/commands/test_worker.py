@@ -47,6 +47,7 @@ class TestRunWorker:
             queue_driver=ANY,
             queues=["default"],
             concurrency=10,
+            config=config,
         )
         mock_worker.start.assert_awaited_once()
         mock_logger.info.assert_called_once()
@@ -77,6 +78,7 @@ class TestRunWorker:
             queue_driver=ANY,
             queues=["high", "low"],
             concurrency=20,
+            config=config,
         )
 
     @patch("asynctasq.cli.commands.worker.Worker")

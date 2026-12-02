@@ -7,37 +7,25 @@ from typing import Any
 
 from asynctasq.config import Config
 from asynctasq.core.models import TaskInfo
-from asynctasq.serializers.base_serializer import BaseSerializer
 
 
 class TaskInfoConverter:
-    """Converts raw bytes to TaskInfo models for monitoring/inspection."""
+    """Converts decoded message data to TaskInfo for monitoring."""
 
-    def __init__(self, serializer: BaseSerializer) -> None:
-        """Initialize with serializer for bytes → dict conversion."""
-        self.serializer = serializer
+    @staticmethod
+    def unknown_task(queue_name: str | None, status: str | None) -> TaskInfo:
+        return TaskInfo(
+            id="unknown",
+            name="unknown",
+            queue=queue_name or "unknown",
+            status=status or "unknown",
+            enqueued_at=datetime.now(UTC),
+        )
 
-    async def convert(
-        self, raw_bytes: bytes, queue_name: str | None, status: str | None
+    def convert(
+        self, task_dict: dict[str, Any], queue_name: str | None, status: str | None
     ) -> TaskInfo:
-        """Convert raw bytes to TaskInfo.
-
-        Returns:
-            TaskInfo with extracted metadata (minimal TaskInfo on deserialization errors)
-        """
-        try:
-            task_dict = await self.serializer.deserialize(raw_bytes)
-        except Exception:
-            # Return a minimal TaskInfo on deserialization error
-            return TaskInfo(
-                id="unknown",
-                name="unknown",
-                queue=queue_name or "unknown",
-                status=status or "unknown",
-                enqueued_at=datetime.now(UTC),
-            )
-
-        # Extract task info from the serialized format
+        """Extract task metadata without running task or ORM code."""
         # Handle both flat format and nested format (class/params/metadata)
         if "metadata" in task_dict:
             # Nested format from serialize()
@@ -49,13 +37,13 @@ class TaskInfoConverter:
             task_name = class_path.rsplit(".", 1)[-1] if "." in class_path else class_path
 
             enqueued_at = self._parse_datetime(metadata.get("dispatched_at")) or datetime.now(UTC)
-            queue = metadata.get("queue", queue_name)
+            queue = queue_name or metadata.get("queue") or "unknown"
         else:
             # Flat format (legacy or direct)
             task_id = task_dict.get("task_id", task_dict.get("id", "unknown"))
             task_name = task_dict.get("task_name", task_dict.get("name", "unknown"))
             enqueued_at = self._parse_datetime(task_dict.get("enqueued_at")) or datetime.now(UTC)
-            queue = task_dict.get("queue", queue_name)
+            queue = queue_name or task_dict.get("queue") or "unknown"
 
         # Parse optional datetime fields
         started_at = self._parse_datetime(task_dict.get("started_at"))
@@ -65,7 +53,7 @@ class TaskInfoConverter:
             id=task_id,
             name=task_name,
             queue=queue,
-            status=task_dict.get("status", status or "unknown"),
+            status=status or task_dict.get("status") or "unknown",
             enqueued_at=enqueued_at,
             started_at=started_at,
             completed_at=completed_at,
@@ -111,6 +99,6 @@ class TaskInfoConverter:
         if isinstance(value, (int, float)):
             try:
                 return datetime.fromtimestamp(value, UTC)
-            except (ValueError, OSError):
+            except (ValueError, OSError, OverflowError):
                 return None
         return None

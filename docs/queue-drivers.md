@@ -39,10 +39,10 @@ All drivers implement the same `BaseDriver` interface, providing:
 
 ✅ **Consistent API** - Same methods across all drivers
 ✅ **Task queueing** - Enqueue tasks with optional delays
-✅ **Reliable dequeue** - Atomic operations with crash recovery
+✅ **Reliable dequeue** - Atomic operations with in-flight delivery tracking
 ✅ **Acknowledgments** - ACK/NACK for reliable processing
 ✅ **Delayed tasks** - Schedule tasks for future execution
-✅ **Visibility timeout** - Automatic recovery of crashed workers
+✅ **Visibility timeout** - Automatic redelivery after a lease expires (PostgreSQL/MySQL/SQS)
 ✅ **Connection pooling** - Efficient resource utilization
 ✅ **Retry strategies** - Exponential backoff for failed tasks (PostgreSQL/MySQL)
 ✅ **Dead-letter queue** - Failed task handling (PostgreSQL/MySQL/SQS)
@@ -55,11 +55,11 @@ All drivers implement the same `BaseDriver` interface, providing:
 
 - Reliable Queue Pattern using `LMOVE` (atomic operations)
 - Delayed tasks with Sorted Sets (score = Unix timestamp)
-- Processing list for crash recovery
+- Processing list for in-flight deliveries. Recovery after a worker crash is manual.
 - Connection pooling for optimal performance
 - RESP3 protocol support
 
-**Requirements:** Redis 6.2+ (for `LMOVE` command support)
+The driver requires Redis 6.2 or later. Worker ACLs need `LMOVE` and `EVAL` and must also allow the commands used inside the scripts. Delayed promotion uses `ZRANGEBYSCORE`, `LPUSH`, and `ZREM` in batches of up to 128. Settlement uses `LPOS`, `LREM`, `LPUSH`, and `INCR`. Retrying a dead-letter entry also uses `RPUSH`.
 
 **Installation:**
 
@@ -262,6 +262,8 @@ uv run python -m asynctasq migrate --driver mysql --mysql-dsn mysql://user:pass@
 - Message visibility timeout
 - Built-in dead-letter queue support
 - Multi-region support
+
+Automatic retries on standard queues cap their delay at 15 minutes to fit SQS message timers.
 
 **Requirements:** AWS account with SQS access
 

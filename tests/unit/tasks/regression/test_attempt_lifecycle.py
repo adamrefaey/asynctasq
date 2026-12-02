@@ -158,7 +158,7 @@ async def test_attempt_lifecycle_reenqueue_and_final_failure(
     reenqueue_calls: list[tuple[str, bytes, int, int]] = []
 
     async def fake_enqueue(
-        queue: str, data: bytes, delay_seconds: int = 0, current_attempt: int = 0
+        queue: str, data: bytes, delay_seconds: int = 0, current_attempt: int = 0, **options: int
     ) -> None:
         reenqueue_calls.append((queue, data, delay_seconds, current_attempt))
 

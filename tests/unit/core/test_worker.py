@@ -587,7 +587,7 @@ class TestWorkerProcessTask:
             await worker._process_task(task_data, "test_queue")
 
         # Assert
-        mock_deserialize.assert_called_once_with(task_data)
+        mock_deserialize.assert_called_once_with(task_data, "test_queue")
         assert worker._tasks_processed == 1
 
     @mark.asyncio
@@ -932,9 +932,13 @@ class TestWorkerHandleTaskFailure:
     """Test Worker._handle_task_failure() method."""
 
     @mark.asyncio
-    async def test_handle_task_failure_retries_when_current_attempt_less_than_max(self) -> None:
+    @mark.parametrize(("limit", "expected_delay"), [(None, 1800), (900, 900)])
+    async def test_handle_task_failure_retries_when_current_attempt_less_than_max(
+        self, limit: int | None, expected_delay: int
+    ) -> None:
         # Arrange
         mock_driver = AsyncMock(spec=BaseDriver)
+        mock_driver.max_delay_seconds = limit
         mock_serializer = MagicMock(spec=BaseSerializer)
         mock_serializer.serialize.return_value = b"serialized"
         worker = Worker(queue_driver=mock_driver, serializer=mock_serializer)
@@ -942,7 +946,7 @@ class TestWorkerHandleTaskFailure:
         task = ConcreteTask(public_param="test")
         # Simulate that the worker already incremented the attempt when starting
         task._current_attempt = 1
-        task.config = {**task.config, "max_attempts": 3, "retry_delay": 60, "queue": "test_queue"}
+        task.config = {**task.config, "max_attempts": 3, "retry_delay": 1800, "queue": "test_queue"}
         exception = ValueError("Test error")
         start_time = datetime.now(UTC)
 
@@ -954,10 +958,15 @@ class TestWorkerHandleTaskFailure:
 
         # Assert - _handle_task_failure should not modify the attempt
         assert task._current_attempt == 1
-        # With current_attempt=1, exponential backoff: 60 * 2^(1-1) = 60
-        mock_driver.enqueue.assert_called_once_with(
-            "test_queue", b"serialized", delay_seconds=60.0, current_attempt=1
+        mock_driver.enqueue.assert_awaited_once_with(
+            "test_queue",
+            b"serialized",
+            delay_seconds=expected_delay,
+            current_attempt=1,
+            visibility_timeout=3600,
+            max_attempts=3,
         )
+        mock_driver.ack.assert_awaited_once_with("test_queue", b"task_data")
 
     @mark.asyncio
     async def test_handle_task_failure_no_retry_when_current_attempt_exceed_max(self) -> None:
@@ -1079,12 +1088,13 @@ class TestWorkerHandleTaskFailure:
             ),
             patch("asynctasq.core.worker.logger"),
         ):
-            # Act & Assert
-            # Exception should propagate (not caught in current implementation)
-            with raises(ValueError, match="Serialization failed"):
-                await worker._handle_task_failure(
-                    task, exception, "test_queue", start_time, b"task_data"
-                )
+            await worker._handle_task_failure(
+                task, exception, "test_queue", start_time, b"task_data"
+            )
+
+        mock_driver.enqueue.assert_not_awaited()
+        mock_driver.ack.assert_awaited_once_with("test_queue", b"task_data")
+        assert worker._tasks_processed == 1
 
     @mark.asyncio
     async def test_handle_task_failure_handles_enqueue_exception_during_retry(self) -> None:
@@ -1102,13 +1112,17 @@ class TestWorkerHandleTaskFailure:
         # Mock enqueue to raise exception
         mock_driver.enqueue = AsyncMock(side_effect=RuntimeError("Enqueue failed"))
 
-        with patch.object(worker._task_serializer, "serialize", return_value=b"serialized"):
-            # Act & Assert
-            # Exception should propagate (not caught in current implementation)
-            with raises(RuntimeError, match="Enqueue failed"):
-                await worker._handle_task_failure(
-                    task, exception, "test_queue", start_time, b"task_data"
-                )
+        with (
+            patch.object(worker._task_serializer, "serialize", return_value=b"serialized"),
+            patch.object(EventRegistry, "emit_nowait") as emit,
+        ):
+            await worker._handle_task_failure(
+                task, exception, "test_queue", start_time, b"task_data"
+            )
+
+        mock_driver.ack.assert_not_awaited()
+        mock_driver.nack.assert_awaited_once_with("test_queue", b"task_data")
+        emit.assert_not_called()
 
 
 @mark.unit
@@ -1337,7 +1351,7 @@ class TestWorkerDeserializeTask:
         mock_serializer.deserialize.return_value = task_data
 
         # Act & Assert
-        with raises(KeyError):
+        with raises(ValueError, match="Task class, parameters, or metadata"):
             await worker._deserialize_task(b"serialized_data")
 
     @mark.asyncio
@@ -1360,7 +1374,7 @@ class TestWorkerDeserializeTask:
             await worker._deserialize_task(b"serialized_data")
 
     @mark.asyncio
-    async def test_deserialize_task_reconstructs_function_task_with_regular_module(self) -> None:
+    async def test_deserialize_task_rejects_undecorated_function(self) -> None:
         # Arrange
         mock_driver = AsyncMock(spec=BaseDriver)
         mock_serializer = MagicMock(spec=BaseSerializer)
@@ -1389,14 +1403,8 @@ class TestWorkerDeserializeTask:
         }
         mock_serializer.deserialize.return_value = task_data
 
-        # Act
-        result = await worker._deserialize_task(b"serialized_data")
-
-        # Assert
-        assert isinstance(result, FunctionTask)
-        assert result.func == json.loads
-        assert result.args == ('{"key": "value"}',)
-        assert result.kwargs == {}
+        with raises(ValueError, match="Only functions registered with @task"):
+            await worker._deserialize_task(b"serialized_data")
 
     @mark.asyncio
     async def test_deserialize_task_handles_function_task_without_func_metadata(self) -> None:
@@ -1450,53 +1458,8 @@ class TestWorkerDeserializeTask:
         mock_serializer.deserialize.return_value = task_data
 
         # Act & Assert
-        with raises((ImportError, AttributeError)):
+        with raises(ValueError, match="Task function is unavailable"):
             await worker._deserialize_task(b"serialized_data")
-
-    @mark.asyncio
-    async def test_deserialize_task_handles_function_task_with_main_module(self) -> None:
-        # Arrange
-        from pathlib import Path
-        import tempfile
-
-        mock_driver = AsyncMock(spec=BaseDriver)
-        mock_serializer = MagicMock(spec=BaseSerializer)
-        worker = Worker(queue_driver=mock_driver, serializer=mock_serializer)
-
-        # Create a temporary Python file with a function
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("def test_func(x):\n    return x * 2\n")
-            temp_file = Path(f.name)
-
-        try:
-            task_data = {
-                "class": f"{FunctionTask.__module__}.{FunctionTask.__name__}",
-                "params": {"args": (5,), "kwargs": {}},
-                "metadata": {
-                    "task_id": "test-id",
-                    "current_attempt": 0,
-                    "queue": "default",
-                    "max_attempts": 3,
-                    "retry_delay": 60,
-                    "timeout": None,
-                    "func_module": "__main__",
-                    "func_name": "test_func",
-                    "func_file": str(temp_file),
-                },
-            }
-            mock_serializer.deserialize.return_value = task_data
-
-            # Act
-            result = await worker._deserialize_task(b"serialized_data")
-
-            # Assert
-            assert isinstance(result, FunctionTask)
-            assert result.func.__name__ == "test_func"
-            # Call the function to verify it works
-            assert result.func(5) == 10
-        finally:
-            # Cleanup
-            temp_file.unlink()
 
     @mark.asyncio
     async def test_deserialize_task_handles_main_module_with_invalid_file(self) -> None:
@@ -1523,9 +1486,7 @@ class TestWorkerDeserializeTask:
         mock_serializer.deserialize.return_value = task_data
 
         # Act & Assert
-        # When file doesn't exist, spec_from_file_location may return None or
-        # exec_module may raise FileNotFoundError. Both are acceptable error conditions.
-        with raises((ImportError, FileNotFoundError)):
+        with raises(ValueError, match="Task function is unavailable"):
             await worker._deserialize_task(b"serialized_data")
 
 
@@ -1915,9 +1876,11 @@ class TestWorkerIntegration:
 
         original_deserialize = worker._deserialize_task
 
-        async def deserialize_with_failing_execute(task_data: bytes) -> BaseTask:
+        async def deserialize_with_failing_execute(
+            task_data: bytes, queue_name: str | None
+        ) -> BaseTask:
             # Deserialize the task normally
-            deserialized_task = await original_deserialize(task_data)
+            deserialized_task = await original_deserialize(task_data, queue_name)
             # Set the failing execute on the deserialized instance
             # This is critical: the deserialized task is a NEW instance,
             # so it doesn't have the custom execute we set on the original task
@@ -1979,7 +1942,12 @@ class TestWorkerIntegration:
             f"This means the retry logic did not execute properly."
         )
         mock_driver.enqueue.assert_called_once_with(
-            "test_queue", serialized, delay_seconds=60, current_attempt=1
+            "test_queue",
+            serialized,
+            delay_seconds=60,
+            current_attempt=1,
+            visibility_timeout=3600,
+            max_attempts=3,
         )
         # Task counter should not increment on failure (only on success)
         assert worker._tasks_processed == 0

@@ -9,6 +9,7 @@
   - [Error Handling](#error-handling)
   - [Performance](#performance)
   - [Production Deployment](#production-deployment)
+  - [Queue Security](#queue-security)
 
 ## Task Design
 
@@ -138,3 +139,15 @@ init()  # Loads from .env file (recommended) or environment variables
 **Deployment Recommendations:**
 
 For complete worker deployment patterns including systemd, Docker, Kubernetes, and other process managers, see [Running Workers](running-workers.md).
+
+## Queue Security
+
+Restrict broker access to trusted application identities. Give producers publish permissions and give workers only the access needed to consume, acknowledge, and retry their queues. Protect monitoring endpoints, arguments, and exception details with application authentication and authorization. Store secrets in a secret manager and pass references in task arguments.
+
+Set `ASYNCTASQ_TASK_SIGNING_KEY` on producers, workers, and monitoring processes to authenticate task messages with HMAC-SHA-256. Use a secret generated from 32 random bytes and encoded as 64 hexadecimal characters. Use separate keys for each deployment. The signature covers the task contents and destination queue. Use TLS for confidentiality, and make side-effecting tasks idempotent because brokers can redeliver valid messages.
+
+Import task and ORM model definitions at worker startup through `--task-module`, `ASYNCTASQ_TASK_MODULES`, or application imports. Define queued functions with `@task` at module scope. Move tasks that previously depended on a producer script's `__main__` file path into importable modules and re-dispatch those jobs. Set `ASYNCTASQ_MAX_TASK_PAYLOAD_BYTES` to a size that fits your tasks and backend. The default is 16 MiB, including the signature.
+
+Before enabling signing or rotating its key, pause producers and drain queues with workers using the current configuration. Change the key on producers, workers, and monitoring processes together before resuming delivery. A worker with a signing key rejects unsigned messages and messages signed with a different key.
+
+Use `rediss://` and `amqps://` for remote Redis and RabbitMQ. For remote PostgreSQL, use `sslmode=verify-full` and configure the CA with `sslrootcert`. Remote MySQL uses certificate and hostname verification by default. Set `ssl_ca` in its DSN when using a private CA. Use IAM roles and HTTPS for SQS, and enforce transport encryption and access controls in the queue policy. [Amazon SQS security best practices](https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-security-best-practices.html)

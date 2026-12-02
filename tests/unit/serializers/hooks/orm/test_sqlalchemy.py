@@ -800,35 +800,17 @@ class TestSqlalchemyImportModelClass:
     def hook(self) -> SqlalchemyOrmHook:
         return SqlalchemyOrmHook()
 
-    def test_import_model_class_regular_path(self, hook: SqlalchemyOrmHook) -> None:
-        """Test _import_model_class imports from regular module path."""
-        # Import a real class to test the mechanism
-        model_class = hook._import_model_class("unittest.mock.MagicMock")
-        assert model_class is not None
-        assert model_class.__name__ == "MagicMock"
-
-    def test_import_model_class_invalid_path(self, hook: SqlalchemyOrmHook) -> None:
-        """Test _import_model_class raises ImportError for invalid path."""
+    def test_rejects_non_model_class(self, hook: SqlalchemyOrmHook) -> None:
         from pytest import raises
 
-        with raises(ImportError):
+        with raises(ValueError, match="Model class does not match the ORM reference"):
+            hook._import_model_class("unittest.mock.MagicMock")
+
+    def test_rejects_unloaded_model(self, hook: SqlalchemyOrmHook) -> None:
+        from pytest import raises
+
+        with raises(ValueError, match="ORM model is unavailable"):
             hook._import_model_class("nonexistent.module.Model")
-
-    def test_import_model_class_main_module_with_file(self, hook: SqlalchemyOrmHook) -> None:
-        """Test _import_model_class with __main__ module and file path."""
-        from pathlib import Path
-        import tempfile
-
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("class TestModel:\n    pass\n")
-            temp_file = f.name
-
-        try:
-            model_class = hook._import_model_class("__main__.TestModel", temp_file)
-            assert model_class is not None
-            assert model_class.__name__ == "TestModel"
-        finally:
-            Path(temp_file).unlink()
 
 
 @mark.unit

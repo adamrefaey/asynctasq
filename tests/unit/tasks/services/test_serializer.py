@@ -11,14 +11,28 @@ Testing Strategy:
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
-from pytest import main, mark, raises
+from pydantic import SecretStr
+from pytest import MonkeyPatch, main, mark, raises
 
+from asynctasq.config import Config
+from asynctasq.serializers import msgspec_serializer
+from asynctasq.serializers.base_serializer import BaseSerializer, InvalidTaskPayload
+from asynctasq.serializers.hooks import AsyncTypeHook
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
 from asynctasq.tasks import AsyncTask, SyncTask
+from asynctasq.tasks import task as queued_task
 from asynctasq.tasks.core.task_config import TaskConfig
 from asynctasq.tasks.services.serializer import TaskSerializer
 from asynctasq.tasks.types.function_task import FunctionTask
+
+
+@queued_task
+def sample_function(
+    value: int | str | dict[str, str], *, b: str = "test", indent: int = 0
+) -> int | str | dict[str, str]:
+    return value
 
 
 class SimpleAsyncTask(AsyncTask):
@@ -84,11 +98,8 @@ class TestTaskSerializerSerialize:
 
     def test_serialize_function_task(self) -> None:
         # Arrange
-        def my_function(a: int, b: str) -> str:
-            return f"{a}_{b}"
-
         serializer = TaskSerializer(MsgspecSerializer())
-        task = FunctionTask(my_function, 10, b="test")
+        task = sample_function(10, b="test")
         task._task_id = "func-task-789"
 
         # Act
@@ -98,7 +109,7 @@ class TestTaskSerializerSerialize:
         assert isinstance(result, bytes)
         assert b"FunctionTask" in result
         assert b"func-task-789" in result
-        assert b"my_function" in result
+        assert b"sample_function" in result
 
     def test_serialize_preserves_config(self) -> None:
         # Arrange
@@ -176,11 +187,8 @@ class TestTaskSerializerDeserialize:
         # Arrange - use a module-level function that can be resolved
         # Local functions inside test methods cannot be deserialized
         # because they're not accessible at module level
-        import os
-
         serializer = TaskSerializer(MsgspecSerializer())
-        # Use os.path.exists which is a known module-level function
-        original = FunctionTask(os.path.exists, "/tmp")
+        original = sample_function("/tmp")
         original._task_id = "func-deserialize"
 
         serialized = serializer.serialize(original)
@@ -296,11 +304,8 @@ class TestTaskSerializerRoundTrip:
     async def test_roundtrip_function_task_with_kwargs(self) -> None:
         # Arrange - use a module-level function
         # Local functions inside test methods cannot be deserialized
-        import json
-
         serializer = TaskSerializer(MsgspecSerializer())
-        # Use json.dumps which accepts kwargs
-        original = FunctionTask(json.dumps, {"key": "value"}, indent=2)
+        original = sample_function({"key": "value"}, indent=2)
         original._task_id = "complex-func"
 
         # Act
@@ -359,8 +364,7 @@ class TestTaskSerializerEdgeCases:
         # Assert
         assert result.id == "info-task-id"
         assert result.name == "SimpleAsyncTask"
-        # Queue from metadata takes precedence over passed queue_name
-        assert result.queue == "test-queue"
+        assert result.queue == "info-queue"
 
     def test_serialize_filters_private_attributes(self) -> None:
         # Arrange
@@ -429,6 +433,71 @@ class TestTaskSerializerMainModule:
         # Assert - module name should be normalized to __main__
         assert b"__main__.SimpleAsyncTask" in serialized
         assert b"__asynctasq_main_" not in serialized
+
+
+@mark.unit
+@mark.asyncio
+async def test_signed_task_is_authenticated_for_execution_and_inspection() -> None:
+    config = Config(task_signing_key=SecretStr("12" * 32))
+    serializer = TaskSerializer(config=config)
+    task = SimpleAsyncTask("hello")
+    task._task_id = "signed-task"
+    raw = serializer.serialize(task, queue_name="inbound")
+    tampered = raw[:-1] + bytes([raw[-1] ^ 1])
+
+    assert (await serializer.deserialize(raw, queue_name="inbound"))._task_id == "signed-task"
+    assert await serializer.get_task_id(raw, "inbound") == "signed-task"
+    assert (await serializer.to_task_info(raw, "inbound", "pending")).id == "signed-task"
+    for payload, queue in [(tampered, "inbound"), (raw, "other")]:
+        with raises(InvalidTaskPayload):
+            await serializer.deserialize(payload, queue_name=queue)
+        assert await serializer.get_task_id(payload, queue) is None
+        assert (await serializer.to_task_info(payload, queue, "pending")).id == "unknown"
+
+
+@mark.unit
+@mark.asyncio
+async def test_invalid_messages_are_rejected_before_calling_custom_decoder() -> None:
+    custom_serializer = AsyncMock(spec=BaseSerializer)
+    serializer = TaskSerializer(
+        custom_serializer,
+        config=Config(task_signing_key=SecretStr("12" * 32), max_task_payload_bytes=128),
+    )
+    for raw in (b"unsigned message", b"X" * 129):
+        with raises(InvalidTaskPayload):
+            await serializer.deserialize(raw, queue_name="inbound")
+        assert await serializer.get_task_id(raw, "inbound") is None
+    custom_serializer.deserialize.assert_not_awaited()
+
+
+@mark.unit
+@mark.asyncio
+async def test_function_arguments_share_the_async_reference_limit(monkeypatch: MonkeyPatch) -> None:
+    decode = AsyncMock(return_value="resolved")
+
+    class ReferenceHook(AsyncTypeHook[str]):
+        type_key = "reference"
+
+        def can_encode(self, obj: object) -> bool:
+            return False
+
+        def encode(self, obj: str) -> dict[str, str]:
+            return {self.type_key: obj}
+
+        async def decode_async(self, data: dict[str, str]) -> str:
+            return await decode(data)
+
+    codec = MsgspecSerializer()
+    codec.register_hook(ReferenceHook())
+    serializer = TaskSerializer(codec)
+    wire = serializer.serialize(sample_function({"reference": "one"}, b="test"))
+    message = codec.decode_data(wire)
+    message["params"]["kwargs"]["b"] = {"reference": "two"}
+    monkeypatch.setattr(msgspec_serializer, "_MAX_ASYNC_REFERENCES", 1)
+
+    with raises(InvalidTaskPayload, match="Too many asynchronous references"):
+        await serializer.deserialize(codec.serialize(message))
+    decode.assert_not_called()
 
 
 if __name__ == "__main__":

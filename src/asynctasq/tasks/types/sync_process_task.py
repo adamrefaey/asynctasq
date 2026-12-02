@@ -7,12 +7,9 @@ operations that need to run in separate processes to bypass Python's GIL.
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import TYPE_CHECKING, Any, override
+from typing import Any, override
 
 from asynctasq.tasks.core.base_task import BaseTask
-
-if TYPE_CHECKING:
-    pass
 
 
 class SyncProcessTask(BaseTask):
@@ -71,6 +68,8 @@ class SyncProcessTask(BaseTask):
     - Shared state (globals, files) must be handled carefully with multiprocessing
     """
 
+    _process_task_modules: tuple[str, ...] | None = None
+
     @override
     async def run(self) -> Any:
         """Execute synchronous task in ProcessPoolExecutor.
@@ -85,20 +84,19 @@ class SyncProcessTask(BaseTask):
         """
         import asyncio
 
+        from asynctasq.config import Config
         from asynctasq.tasks.infrastructure.process_pool_manager import get_default_manager
         from asynctasq.tasks.services.serializer import TaskSerializer
         from asynctasq.tasks.utils.execution_helpers import _sync_process_task_worker
 
-        # Serialize this task instance
-        serializer = TaskSerializer()
-        serialized_task = serializer.serialize(self)
-
-        # Get the process pool
+        task_modules = self._process_task_modules
+        if task_modules is None:
+            task_modules = Config.get().task_modules
+        serialized_task = TaskSerializer._for_local_process().serialize(self)
         pool = get_default_manager().get_sync_pool()
-
-        # Execute the worker function with the serialized task
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(pool, _sync_process_task_worker, serialized_task)
+        return await asyncio.get_running_loop().run_in_executor(
+            pool, _sync_process_task_worker, serialized_task, type(self), task_modules
+        )
 
     @abstractmethod
     def execute(self) -> Any:

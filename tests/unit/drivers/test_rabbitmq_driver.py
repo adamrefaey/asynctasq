@@ -399,14 +399,14 @@ class TestRabbitMQDriverAck:
         mock_message = AsyncMock()
         mock_message.ack = AsyncMock()
         receipt_handle = b"task_data"
-        driver._receipt_handles[receipt_handle] = mock_message
+        driver._receipt_handles.add("default", receipt_handle, mock_message)
 
         # Act
         await driver.ack("default", receipt_handle)
 
         # Assert
         mock_message.ack.assert_called_once()
-        assert receipt_handle not in driver._receipt_handles
+        assert driver._receipt_handles.get("default", receipt_handle) is None
 
     @mark.asyncio
     async def test_ack_with_invalid_receipt_is_safe(self) -> None:
@@ -426,7 +426,7 @@ class TestRabbitMQDriverAck:
         mock_message = AsyncMock()
         mock_message.ack = AsyncMock()
         receipt_handle = b"task_data"
-        driver._receipt_handles[receipt_handle] = mock_message
+        driver._receipt_handles.add("default", receipt_handle, mock_message)
 
         # Mock connection and channel
         mock_connection = AsyncMock()
@@ -451,7 +451,7 @@ class TestRabbitMQDriverAck:
 
             # Assert
             mock_message.ack.assert_called_once()
-            assert receipt_handle not in driver._receipt_handles
+            assert driver._receipt_handles.get("default", receipt_handle) is None
             # Should have published to completed queue
             mock_exchange.publish.assert_called_once()
 
@@ -463,7 +463,7 @@ class TestRabbitMQDriverAck:
         mock_message = AsyncMock()
         mock_message.ack = AsyncMock()
         receipt_handle = b"task_data"
-        driver._receipt_handles[receipt_handle] = mock_message
+        driver._receipt_handles.add("default", receipt_handle, mock_message)
 
         # Mock connection and channel (not connected initially)
         mock_connection = AsyncMock()
@@ -486,7 +486,7 @@ class TestRabbitMQDriverAck:
 
             # Assert
             mock_message.ack.assert_called_once()
-            assert receipt_handle not in driver._receipt_handles
+            assert driver._receipt_handles.get("default", receipt_handle) is None
             # Should have auto-connected and published to completed queue
             mock_exchange.publish.assert_called_once()
             assert driver.connection is not None
@@ -505,14 +505,14 @@ class TestRabbitMQDriverNack:
         mock_message = AsyncMock()
         mock_message.nack = AsyncMock()
         receipt_handle = b"task_data"
-        driver._receipt_handles[receipt_handle] = mock_message
+        driver._receipt_handles.add("default", receipt_handle, mock_message)
 
         # Act
         await driver.nack("default", receipt_handle)
 
         # Assert
         mock_message.nack.assert_called_once_with(requeue=True)
-        assert receipt_handle not in driver._receipt_handles
+        assert driver._receipt_handles.get("default", receipt_handle) is None
 
     @mark.asyncio
     async def test_nack_with_invalid_receipt_is_safe(self) -> None:
@@ -537,14 +537,14 @@ class TestRabbitMQDriverMarkFailed:
         mock_message = AsyncMock()
         mock_message.ack = AsyncMock()
         receipt_handle = b"task_data"
-        driver._receipt_handles[receipt_handle] = mock_message
+        driver._receipt_handles.add("default", receipt_handle, mock_message)
 
         # Act
         await driver.mark_failed("default", receipt_handle)
 
         # Assert
         mock_message.ack.assert_called_once()
-        assert receipt_handle not in driver._receipt_handles
+        assert driver._receipt_handles.get("default", receipt_handle) is None
 
     @mark.asyncio
     async def test_mark_failed_with_invalid_receipt_is_safe(self) -> None:
@@ -889,8 +889,8 @@ class TestRabbitMQDriverEdgeCases:
         # Arrange
         driver = RabbitMQDriver()
         mock_message = AsyncMock()
-        driver._receipt_handles[b"task1"] = mock_message
-        driver._receipt_handles[b"task2"] = mock_message
+        driver._receipt_handles.add("default", b"task1", mock_message)
+        driver._receipt_handles.add("default", b"task2", mock_message)
 
         mock_connection = AsyncMock()
         mock_channel = AsyncMock()

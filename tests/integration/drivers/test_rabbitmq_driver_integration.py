@@ -31,7 +31,7 @@ import pytest_asyncio
 from asynctasq.drivers.rabbitmq_driver import RabbitMQDriver
 
 # Test configuration
-RABBITMQ_URL = "amqp://guest:guest@localhost:5672/"
+RABBITMQ_URL = "amqp://test:test@localhost:5672/"
 TEST_EXCHANGE = "test_asynctasq"
 
 
@@ -443,7 +443,7 @@ class TestRabbitMQDriverWithRealRabbitMQ:
         await rabbitmq_driver.ack("default", receipt)  # Second ack
 
         # Assert - should not raise, receipt handle should be cleared
-        assert receipt not in rabbitmq_driver._receipt_handles
+        assert rabbitmq_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_nack_then_ack_is_safe(self, rabbitmq_driver: RabbitMQDriver) -> None:
@@ -458,7 +458,7 @@ class TestRabbitMQDriverWithRealRabbitMQ:
         await rabbitmq_driver.ack("default", receipt)  # Should not raise
 
         # Assert - receipt handle should be cleared
-        assert receipt not in rabbitmq_driver._receipt_handles
+        assert rabbitmq_driver._receipt_handles.get("default", receipt) is None
 
     @mark.asyncio
     async def test_operations_auto_connect(self, rabbitmq_url: str) -> None:
@@ -520,8 +520,8 @@ class TestRabbitMQDriverWithRealRabbitMQ:
         await rabbitmq_driver.ack("default", receipt1)
 
         # Assert
-        assert receipt1 not in rabbitmq_driver._receipt_handles
-        assert receipt2 in rabbitmq_driver._receipt_handles
+        assert rabbitmq_driver._receipt_handles.get("default", receipt1) is None
+        assert rabbitmq_driver._receipt_handles.get("default", receipt2) is not None
         assert len(rabbitmq_driver._receipt_handles) == 1
 
         # Cleanup
@@ -545,8 +545,8 @@ class TestRabbitMQDriverWithRealRabbitMQ:
         await rabbitmq_driver.nack("default", receipt1)
 
         # Assert
-        assert receipt1 not in rabbitmq_driver._receipt_handles
-        assert receipt2 in rabbitmq_driver._receipt_handles
+        assert rabbitmq_driver._receipt_handles.get("default", receipt1) is None
+        assert rabbitmq_driver._receipt_handles.get("default", receipt2) is not None
         assert len(rabbitmq_driver._receipt_handles) == 1
 
         # Cleanup
@@ -1084,8 +1084,8 @@ class TestRabbitMQDriverAdditionalCoverage:
         )
 
         # Assert - receipt handles should still be valid
-        assert receipt1 in rabbitmq_driver._receipt_handles
-        assert receipt2 in rabbitmq_driver._receipt_handles
+        assert rabbitmq_driver._receipt_handles.get("default", receipt1) is not None
+        assert rabbitmq_driver._receipt_handles.get("default", receipt2) is not None
         assert size == 1  # task3 is in queue
 
         # Cleanup

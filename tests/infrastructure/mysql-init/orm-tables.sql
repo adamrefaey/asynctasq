@@ -60,10 +60,3 @@ CREATE TABLE IF NOT EXISTS tortoise_test_orders (
     INDEX idx_tortoise_test_orders_order_number (order_number),
     INDEX idx_tortoise_test_orders_status (status)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
-
--- Grant permissions to test user
-GRANT ALL PRIVILEGES ON test_db.sqlalchemy_test_users TO 'test'@'%';
-GRANT ALL PRIVILEGES ON test_db.sqlalchemy_test_user_sessions TO 'test'@'%';
-GRANT ALL PRIVILEGES ON test_db.django_test_products TO 'test'@'%';
-GRANT ALL PRIVILEGES ON test_db.tortoise_test_orders TO 'test'@'%';
-FLUSH PRIVILEGES;

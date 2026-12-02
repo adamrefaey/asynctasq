@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     from asynctasq.drivers.base_driver import BaseDriver
     from asynctasq.tasks.services.serializer import TaskSerializer
 
+_LOOKUP_PAGE_SIZE = 50
+
 
 class TaskRepository:
     """Task repository for queries and persistence (Repository pattern)."""
@@ -74,24 +76,18 @@ class TaskRepository:
         if raw_bytes is not None:
             return (raw_bytes, None, None)
 
-        # Fallback to scanning
-        raw_tasks, _ = await self.driver.get_tasks(
-            status=None, queue=None, limit=self.scan_limit, offset=0
-        )
-        for raw_bytes, queue_name, status in raw_tasks:
-            try:
-                task_dict = await self.serializer.serializer.deserialize(raw_bytes)
-                if self._extract_task_id(task_dict) == task_id:
+        offset = 0
+        while offset < self.scan_limit:
+            records, total = await self.get_tasks(
+                limit=min(_LOOKUP_PAGE_SIZE, self.scan_limit - offset), offset=offset
+            )
+            for raw_bytes, queue_name, status in records:
+                if await self.serializer.get_task_id(raw_bytes, queue_name) == task_id:
                     return (raw_bytes, queue_name, status)
-            except Exception:
-                continue
+            offset += len(records)
+            if not records or offset >= total:
+                break
         return None
-
-    def _extract_task_id(self, task_dict: dict) -> str | None:
-        """Extract task ID from serialized dict (handles nested and flat formats)."""
-        if "metadata" in task_dict:
-            return task_dict.get("metadata", {}).get("task_id")
-        return task_dict.get("task_id", task_dict.get("id"))
 
     async def get_task_by_id(self, task_id: str) -> tuple[bytes, str | None, str | None] | None:
         """Get raw task by ID (efficient lookup or scan fallback)."""

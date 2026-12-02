@@ -12,7 +12,7 @@ Testing Strategy:
 # from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pytest import main, mark, raises
 
@@ -21,6 +21,12 @@ from asynctasq.core.dispatcher import Dispatcher, cleanup, get_dispatcher
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.serializers import BaseSerializer
 from asynctasq.tasks import AsyncTask, FunctionTask
+from asynctasq.tasks import task as queued_task
+
+
+@queued_task
+def format_value(x: int, y: str = "") -> str:
+    return f"{x}:{y}"
 
 
 # Test implementations for abstract Task
@@ -568,11 +574,7 @@ class TestDispatcherSerializeTask:
         mock_serializer = MagicMock(spec=BaseSerializer)
         dispatcher = Dispatcher(driver=mock_driver, serializer=mock_serializer)
 
-        def test_func(x: int, y: str) -> str:
-            """Test function."""
-            return f"{x}:{y}"
-
-        task = FunctionTask(test_func, 1, y="test")
+        task = format_value(1, y="test")
         task._task_id = "test-id"
         task._current_attempt = 0
         task._dispatched_at = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
@@ -584,108 +586,18 @@ class TestDispatcherSerializeTask:
         mock_serializer.serialize.assert_called_once()
         call_arg = mock_serializer.serialize.call_args[0][0]
         assert call_arg["class"] == f"{FunctionTask.__module__}.{FunctionTask.__name__}"
-        assert call_arg["metadata"]["func_name"] == "test_func"
-        assert call_arg["metadata"]["func_module"] == test_func.__module__
-        # func_file is now always included to support modules not in Python path
-        assert "func_file" in call_arg["metadata"]
-        assert call_arg["metadata"]["func_file"].endswith("test_dispatcher.py")
-
-    def test_serialize_function_task_handles_main_module_with_file_path(self) -> None:
-        # Arrange
-        from pathlib import Path
-        import tempfile
-
-        mock_driver = MagicMock(spec=BaseDriver)
-        mock_serializer = MagicMock(spec=BaseSerializer)
-        dispatcher = Dispatcher(driver=mock_driver, serializer=mock_serializer)
-
-        # Create a temporary Python file and define a function in it
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("def test_func(x):\n    return x * 2\n")
-            temp_file = Path(f.name)
-
-        try:
-            # Import the function from the temp file
-            import importlib.util
-
-            spec = importlib.util.spec_from_file_location("temp_module", temp_file)
-            if spec is None or spec.loader is None:
-                raise ValueError("Could not load module spec")
-            temp_module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(temp_module)
-
-            # Set module name to __main__ to simulate main module
-            temp_module.test_func.__module__ = "__main__"  # type: ignore[attr-defined]
-
-            task = FunctionTask(temp_module.test_func, 5)  # type: ignore[attr-defined]
-            task._task_id = "test-id"
-            task._current_attempt = 0
-            task._dispatched_at = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
-
-            # Act
-            dispatcher._task_serializer.serialize(task)
-
-            # Assert
-            call_arg = mock_serializer.serialize.call_args[0][0]
-            assert call_arg["metadata"]["func_name"] == "test_func"
-            assert call_arg["metadata"]["func_module"] == "__main__"
-            assert "func_file" in call_arg["metadata"]
-            assert call_arg["metadata"]["func_file"] == str(temp_file)
-        finally:
-            # Cleanup
-            temp_file.unlink()
-
-    def test_serialize_function_task_handles_main_module_file_path_error(self) -> None:
-        # Arrange
-        mock_driver = MagicMock(spec=BaseDriver)
-        mock_serializer = MagicMock(spec=BaseSerializer)
-        dispatcher = Dispatcher(driver=mock_driver, serializer=mock_serializer)
-
-        # Create a mock function that simulates __main__ module
-        # but __code__.co_filename raises an error
-        mock_func = MagicMock()
-        mock_func.__name__ = "test_func"
-        mock_func.__module__ = "__main__"
-        mock_code = MagicMock()
-        # Make co_filename raise OSError when accessed
-        type(mock_code).co_filename = PropertyMock(side_effect=OSError("Cannot get file path"))
-        mock_func.__code__ = mock_code
-
-        task = FunctionTask(mock_func)
-        task._task_id = "test-id"
-        task._current_attempt = 0
-        task._dispatched_at = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
-
-        # Act & Assert - should raise OSError when trying to access co_filename
-        with raises(OSError):
-            dispatcher._task_serializer.serialize(task)
-
-    def test_serialize_function_task_handles_main_module_type_error(self) -> None:
-        # Arrange
-        mock_driver = MagicMock(spec=BaseDriver)
-        mock_serializer = MagicMock(spec=BaseSerializer)
-        dispatcher = Dispatcher(driver=mock_driver, serializer=mock_serializer)
-
-        # Create a mock function that simulates __main__ module
-        # but doesn't have __code__ attribute (like built-in functions)
-        mock_func = MagicMock()
-        mock_func.__name__ = "test_func"
-        mock_func.__module__ = "__main__"
-        # Remove __code__ to simulate a function without co_filename
-        del mock_func.__code__
-
-        task = FunctionTask(mock_func)
-        task._task_id = "test-id"
-        task._current_attempt = 0
-        task._dispatched_at = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
-
-        # Act - should handle AttributeError gracefully and not include func_file
-        dispatcher._task_serializer.serialize(task)
-
-        # Assert - func_file should not be present when __code__ is unavailable
-        mock_serializer.serialize.assert_called_once()
-        call_arg = mock_serializer.serialize.call_args[0][0]
+        assert call_arg["metadata"]["func_name"] == "format_value"
+        assert call_arg["metadata"]["func_module"] == __name__
         assert "func_file" not in call_arg["metadata"]
+
+    def test_serialize_function_task_rejects_unregistered_callable(self) -> None:
+        dispatcher = Dispatcher(driver=MagicMock(spec=BaseDriver))
+
+        def local_function() -> None:
+            pass
+
+        with raises(ValueError, match="Task function is unavailable"):
+            dispatcher._task_serializer.serialize(FunctionTask(local_function))
 
     def test_serialize_function_task_excludes_func_from_params(self) -> None:
         # Arrange
@@ -693,10 +605,7 @@ class TestDispatcherSerializeTask:
         mock_serializer = MagicMock(spec=BaseSerializer)
         dispatcher = Dispatcher(driver=mock_driver, serializer=mock_serializer)
 
-        def test_func(x: int) -> int:
-            return x * 2
-
-        task = FunctionTask(test_func, 5)
+        task = format_value(5)
         task._task_id = "test-id"
         task._current_attempt = 0
 

@@ -32,9 +32,9 @@ def setup_logging() -> None:
             RichHandler(
                 console=console,
                 rich_tracebacks=True,
-                tracebacks_show_locals=True,
+                tracebacks_show_locals=False,
                 show_path=False,
-                markup=True,
+                markup=False,
                 log_time_format="[%X]",
             )
         ],

@@ -22,6 +22,9 @@ RESERVED_NAMES = frozenset(
         "retry_after",
         "max_attempts",
         "timeout",
+        "visibility_timeout",
+        "mark_attempt_started",
+        "current_attempt",
     }
 )
 
