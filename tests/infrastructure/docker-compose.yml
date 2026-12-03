@@ -1,6 +1,6 @@
 services:
   sqs:
-    image: ghcr.io/getmoto/motoserver:5.2.4@sha256:120b1589c6df7e35d2092935f6ff724486bb2c4189d0e36ce795baba1400ffd2
+    image: ghcr.io/getmoto/motoserver:5.2.6@sha256:344e076f31ad1f5ff1ec4492f741e7d42911d1c7a1ef9b1590f56c340b968513
     ports:
       - "127.0.0.1:4566:5000"
     environment:
