@@ -485,7 +485,7 @@ all = [
     { name = "tortoise-orm" },
     { name = "types-aioboto3", extra = ["sqs"] },
     { name = "urllib3" },
-    { name = "uvloop", marker = "implementation_name == 'cpython' and (sys_platform == 'darwin' or sys_platform == 'linux')" },
+    { name = "uvloop", marker = "(implementation_name == 'cpython' and sys_platform == 'darwin') or (implementation_name == 'cpython' and sys_platform == 'linux')" },
     { name = "winloop", marker = "implementation_name == 'cpython' and sys_platform == 'win32'" },
 ]
 django = [
@@ -494,7 +494,7 @@ django = [
     { name = "sqlparse" },
 ]
 fast-loop = [
-    { name = "uvloop", marker = "implementation_name == 'cpython' and (sys_platform == 'darwin' or sys_platform == 'linux')" },
+    { name = "uvloop", marker = "(implementation_name == 'cpython' and sys_platform == 'darwin') or (implementation_name == 'cpython' and sys_platform == 'linux')" },
     { name = "winloop", marker = "implementation_name == 'cpython' and sys_platform == 'win32'" },
 ]
 fastapi = [
@@ -594,9 +594,9 @@ requires-dist = [
     { name = "sqlalchemy", marker = "extra == 'sqlalchemy'", specifier = ">=2.0.22" },
     { name = "sqlparse", marker = "extra == 'django'", specifier = ">=0.6.0" },
     { name = "tortoise-orm", marker = "extra == 'tortoise'", specifier = ">=0.21.0" },
-    { name = "types-aioboto3", extras = ["sqs"], marker = "extra == 'sqs'", specifier = ">=12.0.0" },
+    { name = "types-aioboto3", extras = ["sqs"], marker = "extra == 'sqs'", specifier = ">=15.5.0" },
     { name = "urllib3", marker = "extra == 'sqs'", specifier = ">=2.8.0" },
-    { name = "uvloop", marker = "implementation_name == 'cpython' and ((sys_platform == 'darwin' and extra == 'fast-loop') or (sys_platform == 'linux' and extra == 'fast-loop'))", specifier = ">=0.23.0" },
+    { name = "uvloop", marker = "(implementation_name == 'cpython' and sys_platform == 'darwin' and extra == 'fast-loop') or (implementation_name == 'cpython' and sys_platform == 'linux' and extra == 'fast-loop')", specifier = ">=0.23.0" },
     { name = "winloop", marker = "implementation_name == 'cpython' and sys_platform == 'win32' and extra == 'fast-loop'", specifier = ">=0.8.4" },
 ]
 provides-extras = ["fast-loop", "redis", "sqs", "postgres", "mysql", "rabbitmq", "sqlalchemy", "django", "tortoise", "fastapi", "monitor", "all"]
