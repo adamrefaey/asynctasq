@@ -59,7 +59,7 @@ mysql = ["asyncmy>=0.2.12", "cryptography>=50.0.0"]
 rabbitmq = ["aio-pika>=9.3.1", "idna>=3.15", "multidict>=6.9.1"]
 sqlalchemy = ["sqlalchemy>=2.0.22", "greenlet>=3.0.0"]
 django = ["django>=6.1.1", "psycopg2-binary>=2.9.9", "sqlparse>=0.6.0"]
-tortoise = ["tortoise-orm>=0.21.0", "anyio>=4.14.2", "idna>=3.15"]
+tortoise = ["tortoise-orm>=1.1.9", "anyio>=4.14.2", "idna>=3.15"]
 fastapi = ["fastapi>=0.165.0", "anyio>=4.14.2", "idna>=3.15"]
 monitor = ["redis[hiredis]>=5.0.1"]                       # Required for real-time monitoring UI
 
