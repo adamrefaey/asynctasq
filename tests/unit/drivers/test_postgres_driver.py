@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -39,6 +40,31 @@ def test_queue_table_names_are_validated_on_assignment() -> None:
 
 @mark.unit
 class TestPostgresDriverConnection:
+    @mark.asyncio
+    @patch("asynctasq.drivers.postgres_driver.create_pool", new_callable=AsyncMock)
+    async def test_concurrent_cold_connections_create_one_pool(
+        self, create_pool: AsyncMock
+    ) -> None:
+        pool = AsyncMock()
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def open_pool(**options: object) -> AsyncMock:
+            waiting.set()
+            await release.wait()
+            return pool
+
+        create_pool.side_effect = open_pool
+        driver = PostgresDriver()
+        connections = asyncio.gather(*(driver.connect() for _ in range(20)))
+        await waiting.wait()
+        release.set()
+        await connections
+        await driver.disconnect()
+
+        create_pool.assert_awaited_once()
+        pool.close.assert_awaited_once()
+
     @mark.asyncio
     @patch("asynctasq.drivers.postgres_driver.create_pool", new_callable=AsyncMock)
     async def test_connect(self, mock_create_pool: AsyncMock) -> None:
@@ -102,29 +128,9 @@ class TestPostgresDriverStatsAndManagement:
     async def test_get_queue_stats_and_global(self) -> None:
         driver = PostgresDriver(dsn="postgresql://user:pass@localhost/db")
         mock_pool = AsyncMock()
-        mock_conn = AsyncMock()
-
-        mock_acquire_context = MagicMock()
-        mock_acquire_context.__aenter__ = AsyncMock(return_value=mock_conn)
-        mock_acquire_context.__aexit__ = AsyncMock(return_value=None)
-        mock_pool.acquire = MagicMock(return_value=mock_acquire_context)
-
-        # transaction context manager for asyncpg (async with conn.transaction())
-        tx_ctx = MagicMock()
-        tx_ctx.__aenter__ = AsyncMock(return_value=None)
-        tx_ctx.__aexit__ = AsyncMock(return_value=None)
-        mock_conn.transaction = MagicMock(return_value=tx_ctx)
-
-        # fetchrow side effects for get_queue_stats: depth, processing, failed
-        # then for get_global_stats: pending, processing, failed, total
-        mock_conn.fetchrow.side_effect = [
-            {"count": 5},
-            {"count": 2},
-            {"count": 1},
-            {"count": 10},
-            {"count": 3},
-            {"count": 1},
-            {"count": 20},
+        mock_pool.fetchrow.side_effect = [
+            {"depth": 5, "processing": 2, "failed": 1},
+            {"pending": 10, "running": 3, "failed": 1, "total": 20},
         ]
 
         driver.pool = mock_pool

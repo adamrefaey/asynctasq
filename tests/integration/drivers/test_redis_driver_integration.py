@@ -29,6 +29,7 @@ import pytest_asyncio
 from redis.asyncio import Redis
 from redis.exceptions import ResponseError
 
+from asynctasq.drivers._redis_leases import ENTRY_PREFIX, entry_body
 from asynctasq.drivers.redis_driver import RedisDriver, maybe_await
 
 # Test configuration
@@ -93,11 +94,7 @@ async def clean_queue(redis_client: Redis) -> AsyncGenerator[None, None]:
 
 @mark.integration
 class TestRedisDriverWithRealRedis:
-    """Integration tests for RedisDriver using real Redis.
-
-    Tests validate the Reliable Queue Pattern implementation using LMOVE/BLMOVE
-    as documented in https://redis.io/docs/latest/commands/lmove/
-    """
+    """Validate Redis FIFO delivery, settlement, and crash recovery."""
 
     @mark.asyncio
     async def test_driver_initialization(self, redis_driver: RedisDriver) -> None:
@@ -189,8 +186,10 @@ class TestRedisDriverWithRealRedis:
 
         # Assert
         # Check task exists in delayed set
-        score = await maybe_await(redis_client.zscore("queue:default:delayed", task_data))
-        assert score is not None
+        [(entry, score)] = await redis_client.zrange(
+            "queue:default:delayed", 0, -1, withscores=True
+        )
+        assert entry_body(entry) == task_data
 
         # Score should be approximately current_time + delay
         expected_time = before_time + delay_seconds
@@ -214,7 +213,11 @@ class TestRedisDriverWithRealRedis:
 
         # Assert - tasks should be ordered by score (execution time)
         all_tasks = await maybe_await(redis_client.zrange("queue:default:delayed", 0, -1))
-        assert all_tasks == [b"task2", b"task1", b"task3"]  # Sorted by delay
+        assert [entry_body(entry) for entry in all_tasks] == [
+            b"task2",
+            b"task1",
+            b"task3",
+        ]  # Sorted by delay
 
     @mark.asyncio
     async def test_enqueue_to_different_queues(
@@ -247,22 +250,93 @@ class TestRedisDriverWithRealRedis:
         assert result == task_data
 
     @mark.asyncio
-    async def test_dequeue_moves_task_to_processing(
+    async def test_dequeue_records_processing_lease(
         self, redis_driver: RedisDriver, redis_client: Redis
     ) -> None:
-        """dequeue() should atomically move task from main queue to processing list (LMOVE)."""
+        """dequeue() should atomically move a ready job to in-flight storage."""
         # Arrange
         await maybe_await(redis_client.lpush("queue:default", b"task1", b"task2"))
 
         # Act
         dequeued = await redis_driver.dequeue("default", poll_seconds=0)
 
-        # Assert - task moved from main queue to processing list
-        assert dequeued == b"task1"  # FIFO: LMOVE RIGHT takes from right (oldest)
+        # The oldest task now has a visibility deadline.
+        assert dequeued == b"task1"
         main_queue_size = await maybe_await(redis_client.llen("queue:default"))
-        processing_size = await maybe_await(redis_client.llen("queue:default:processing"))
+        processing_size = await maybe_await(redis_client.zcard("queue:default:leases"))
         assert main_queue_size == 1  # One task remains in main queue
         assert processing_size == 1  # One task now in processing
+
+    @mark.parametrize("settle", ["ack", "nack", "mark_failed"])
+    @mark.asyncio
+    async def test_expired_lease_is_recovered_and_fences_stale_consumer(
+        self, redis_driver: RedisDriver, redis_client: Redis, settle: str
+    ) -> None:
+        queue = "default"
+        leases = "queue:default:leases"
+        other = RedisDriver(url=redis_driver.url, db=redis_driver.db)
+        try:
+            await redis_driver.enqueue(queue, b"task", visibility_timeout=3)
+            original = await redis_driver.dequeue(queue)
+            assert original == b"task"
+            [(lease, score)] = await redis_client.zrange(leases, 0, -1, withscores=True)
+            seconds, micros = await redis_client.time()
+            assert 0 < score - (seconds + micros / 1_000_000) <= 3
+            await redis_client.zadd(leases, {lease: 0})
+
+            recovered = await other.dequeue(queue)
+            assert recovered == original and recovered is not original
+            await getattr(redis_driver, settle)(queue, original)
+            assert await other.get_tasks(status="running", queue=queue) == (
+                [(b"task", queue, "running")],
+                1,
+            )
+            assert await other.dequeue(queue) is None
+            await other.ack(queue, recovered)
+            stats = await other.get_queue_stats(queue)
+            assert (stats["processing"], stats["completed_total"], stats["failed_total"]) == (
+                0,
+                1,
+                0,
+            )
+        finally:
+            await other.disconnect()
+
+    @mark.asyncio
+    async def test_identical_delayed_jobs_are_delivered_independently(
+        self, redis_driver: RedisDriver, redis_client: Redis
+    ) -> None:
+        queue = "default"
+        key = "queue:default:delayed"
+        body = ENTRY_PREFIX + b"test"
+        for _ in range(2):
+            await redis_driver.enqueue(queue, body, delay_seconds=10)
+        entries = await redis_client.zrange(key, 0, -1)
+        assert len(entries) == 2
+        await redis_client.zadd(key, dict.fromkeys(entries, 0))
+
+        first, second = [await redis_driver.dequeue(queue) for _ in range(2)]
+        assert first is not None and second is not None
+        assert first == second == body
+        assert first is not second
+        await redis_driver.ack(queue, first)
+        await redis_driver.ack(queue, first)
+        assert await redis_driver.get_tasks(status="running", queue=queue) == (
+            [(body, queue, "running")],
+            1,
+        )
+        await redis_driver.ack(queue, second)
+        assert (await redis_driver.get_queue_stats(queue))["completed_total"] == 2
+
+    @mark.asyncio
+    async def test_delete_framed_ready_and_leased_jobs(self, redis_driver: RedisDriver) -> None:
+        await redis_driver.enqueue("default", b"pending", visibility_timeout=25)
+        assert await redis_driver.delete_raw_task("default", b"pending")
+        assert await redis_driver.dequeue("default") is None
+        await redis_driver.enqueue("default", b"running", visibility_timeout=25)
+        assert await redis_driver.dequeue("default") == b"running"
+        assert await redis_driver.delete_raw_task("default", b"running")
+        assert await redis_driver.get_tasks(queue="default") == ([], 0)
 
     @mark.asyncio
     async def test_dequeue_fifo_order(self, redis_driver: RedisDriver) -> None:

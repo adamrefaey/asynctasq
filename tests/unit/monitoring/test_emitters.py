@@ -1,5 +1,6 @@
 """Tests for event emitters."""
 
+import asyncio
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, patch
 
@@ -160,7 +161,7 @@ class TestRedisEventEmitter:
 
         # Mock the Redis client
         mock_client = AsyncMock()
-        emitter._client = mock_client
+        emitter._clients[asyncio.get_running_loop()] = mock_client
 
         await emitter.emit(sample_task_event)
 
@@ -185,7 +186,7 @@ class TestRedisEventEmitter:
             emitter = RedisEventEmitter()
 
         mock_client = AsyncMock()
-        emitter._client = mock_client
+        emitter._clients[asyncio.get_running_loop()] = mock_client
 
         await emitter.emit(sample_worker_event)
 
@@ -204,8 +205,8 @@ class TestRedisEventEmitter:
         with patch("asynctasq.monitoring.emitters.Config.get", return_value=mock_config):
             emitter = RedisEventEmitter()
 
-        # _client should be None initially
-        assert emitter._client is None
+        # No connection is created during construction
+        assert not emitter._clients
 
         # Mock Redis.from_url
         with patch("redis.asyncio.Redis.from_url") as mock_redis_from_url:
@@ -218,7 +219,7 @@ class TestRedisEventEmitter:
             mock_redis_from_url.assert_called_once_with(
                 "redis://localhost:6379", decode_responses=False
             )
-            assert emitter._client == mock_client
+            assert emitter._clients[asyncio.get_running_loop()] is mock_client
             mock_client.publish.assert_called_once()
 
     @mark.asyncio
@@ -238,7 +239,7 @@ class TestRedisEventEmitter:
 
         mock_client = AsyncMock()
         mock_client.publish.side_effect = Exception("Connection failed")
-        emitter._client = mock_client
+        emitter._clients[asyncio.get_running_loop()] = mock_client
 
         # Should not raise
         await emitter.emit(sample_task_event)
@@ -259,12 +260,12 @@ class TestRedisEventEmitter:
             emitter = RedisEventEmitter()
 
         mock_client = AsyncMock()
-        emitter._client = mock_client
+        emitter._clients[asyncio.get_running_loop()] = mock_client
 
         await emitter.close()
 
         mock_client.aclose.assert_called_once()
-        assert emitter._client is None
+        assert not emitter._clients
 
     @mark.asyncio
     async def test_close_without_client_is_safe(self) -> None:
@@ -430,8 +431,8 @@ class TestEmitterEdgeCases:
         """Test RedisEventEmitter.close handles None client gracefully."""
         emitter = RedisEventEmitter()
 
-        # _client is None initially
-        assert emitter._client is None
+        # No connection is created during construction
+        assert not emitter._clients
 
         # Should not raise error
         await emitter.close()
@@ -442,7 +443,7 @@ class TestEmitterEdgeCases:
         emitter = RedisEventEmitter()
         mock_client = AsyncMock()
         mock_client.aclose.side_effect = Exception("Close error")
-        emitter._client = mock_client
+        emitter._clients[asyncio.get_running_loop()] = mock_client
 
         # Should raise the exception
         with raises(Exception, match="Close error"):
@@ -454,7 +455,7 @@ class TestEmitterEdgeCases:
         emitter = RedisEventEmitter()
         mock_client = AsyncMock()
         mock_client.publish.side_effect = ConnectionError("Connection failed")
-        emitter._client = mock_client
+        emitter._clients[asyncio.get_running_loop()] = mock_client
 
         event = TaskEvent(
             event_type=EventType.TASK_STARTED,
@@ -473,7 +474,7 @@ class TestEmitterEdgeCases:
         """Test RedisEventEmitter.emit handles JSON serialization errors."""
         emitter = RedisEventEmitter()
         mock_client = AsyncMock()
-        emitter._client = mock_client
+        emitter._clients[asyncio.get_running_loop()] = mock_client
 
         # Create an event with non-serializable data
         event = TaskEvent(
@@ -762,7 +763,7 @@ class TestRedisEventEmitterSerialization:
         from unittest.mock import patch
 
         emitter = RedisEventEmitter()
-        emitter._client = AsyncMock()
+        emitter._clients[asyncio.get_running_loop()] = AsyncMock()
 
         event = TaskEvent(
             event_type=EventType.TASK_STARTED,
@@ -786,59 +787,34 @@ class TestRedisEventEmitterConnection:
     """Test Redis event emitter connection management."""
 
     @mark.asyncio
-    async def test_ensure_connected_creates_client_once(self) -> None:
-        """Test _ensure_connected creates client only once."""
+    async def test_reuses_client_within_one_loop(self) -> None:
         emitter = RedisEventEmitter(redis_url="redis://test:6379")
 
-        assert emitter._client is None
-
-        with patch("redis.asyncio.Redis.from_url") as mock_from_url:
-            mock_client = AsyncMock()
-            mock_from_url.return_value = mock_client
-
-            # First call
-            await emitter._ensure_connected()
-            assert emitter._client is mock_client
-            assert mock_from_url.call_count == 1
-
-            # Second call - should not create new client
-            await emitter._ensure_connected()
-            assert emitter._client is mock_client
-            assert mock_from_url.call_count == 1  # Still 1
-
-    @mark.asyncio
-    async def test_emit_calls_ensure_connected(self) -> None:
-        """Test emit calls _ensure_connected before publishing."""
-        emitter = RedisEventEmitter()
-
-        event = TaskEvent(
-            event_type=EventType.TASK_STARTED,
-            task_id="test-789",
-            task_name="TestTask",
-            queue="default",
-            worker_id="worker-1",
-            timestamp=datetime.now(UTC),
-            attempt=1,
-        )
-
-        with patch.object(emitter, "_ensure_connected") as mock_ensure:
-            mock_client = AsyncMock()
-            emitter._client = mock_client
-
-            await emitter.emit(event)
-
-            mock_ensure.assert_called_once()
-
-    @mark.asyncio
-    async def test_close_sets_client_to_none(self) -> None:
-        """Test close sets _client to None after closing."""
-        emitter = RedisEventEmitter()
-        mock_client = AsyncMock()
-        emitter._client = mock_client
+        with patch("redis.asyncio.Redis.from_url", return_value=AsyncMock()) as create:
+            assert emitter._get_client() is emitter._get_client()
+            create.assert_called_once()
 
         await emitter.close()
+        assert not emitter._clients
 
-        assert emitter._client is None
+    def test_closing_one_loop_keeps_the_other_redis_client(self) -> None:
+        emitter = RedisEventEmitter(redis_url="redis://test:6379")
+        first_client, second_client = AsyncMock(), AsyncMock()
+
+        async def open_client():
+            return emitter._get_client()
+
+        with patch("redis.asyncio.Redis.from_url", side_effect=[first_client, second_client]):
+            with asyncio.Runner() as first, asyncio.Runner() as second:
+                assert first.run(open_client()) is first_client
+                assert second.run(open_client()) is second_client
+
+                second.run(emitter.close())
+                second_client.aclose.assert_awaited_once()
+                first_client.aclose.assert_not_awaited()
+                assert first.run(open_client()) is first_client
+                first.run(emitter.close())
+                assert not emitter._clients
 
 
 if __name__ == "__main__":

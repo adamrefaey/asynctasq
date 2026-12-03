@@ -47,6 +47,9 @@ class MySQLDriver(BaseDriver):
     keep_completed_tasks: bool = False
     warmup_connections: int = 0
     pool: Pool | None = field(default=None, init=False, repr=False)
+    _connection_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
+    )
     _receipt_handles: DeliveryReceipts[tuple[int, datetime]] = field(
         default_factory=DeliveryReceipts, init=False, repr=False
     )
@@ -58,16 +61,18 @@ class MySQLDriver(BaseDriver):
 
     async def connect(self) -> None:
         """Initialize asyncmy connection pool with configurable size."""
-        if self.pool is None:
-            self.pool = await create_pool(
-                minsize=self.min_pool_size,
-                maxsize=self.max_pool_size,
-                **mysql_connection_kwargs(self.dsn),
-            )
+        async with self._connection_lock:
+            if self.pool is None:
+                self.pool = await create_pool(
+                    minsize=self.min_pool_size,
+                    maxsize=self.max_pool_size,
+                    autocommit=True,
+                    **mysql_connection_kwargs(self.dsn),
+                )
 
-            # Pre-establish connections to avoid cold-start latency
-            if self.warmup_connections > 0:
-                await self._warmup_connection_pool(self.warmup_connections)
+                # Pre-establish connections to avoid cold-start latency
+                if self.warmup_connections > 0:
+                    await self._warmup_connection_pool(self.warmup_connections)
 
     async def _warmup_connection_pool(self, n: int) -> None:
         """Pre-establish N connections to avoid cold-start latency (~4-5ms per connection).
@@ -88,11 +93,12 @@ class MySQLDriver(BaseDriver):
 
     async def disconnect(self) -> None:
         """Close connection pool and cleanup."""
-        if self.pool:
-            self.pool.close()
-            await self.pool.wait_closed()
-            self.pool = None
-        self._receipt_handles.clear()
+        async with self._connection_lock:
+            pool, self.pool = self.pool, None
+            self._receipt_handles.clear()
+            if pool is not None:
+                pool.close()
+                await pool.wait_closed()
 
     async def init_schema(self) -> None:
         """Initialize database schema for queue and dead-letter tables.
@@ -184,25 +190,18 @@ class MySQLDriver(BaseDriver):
                 (queue_name, payload, available_at, status, current_attempt, max_attempts, visibility_timeout_seconds, created_at)
             VALUES (%s, %s, DATE_ADD(NOW(6), INTERVAL %s SECOND), 'pending', %s, %s, %s, NOW(6))
         """
-        async with self.pool.acquire() as conn:
-            await conn.begin()
-            try:
-                async with conn.cursor() as cursor:
-                    await cursor.execute(
-                        query,
-                        (
-                            queue_name,
-                            task_data,
-                            delay_seconds,
-                            current_attempt,
-                            max_attempts,
-                            visibility_timeout,
-                        ),
-                    )
-                await conn.commit()
-            except Exception:
-                await conn.rollback()
-                raise
+        async with self.pool.acquire() as conn, conn.cursor() as cursor:
+            await cursor.execute(
+                query,
+                (
+                    queue_name,
+                    task_data,
+                    delay_seconds,
+                    current_attempt,
+                    max_attempts,
+                    visibility_timeout,
+                ),
+            )
 
     async def dequeue(self, queue_name: str, poll_seconds: int = 0) -> bytes | None:
         """Retrieve next available task with transactional locking and polling support.
@@ -281,7 +280,7 @@ class MySQLDriver(BaseDriver):
                             )
                         else:
                             await conn.rollback()
-                except Exception:
+                except BaseException:
                     await conn.rollback()
                     raise
 
@@ -315,29 +314,20 @@ class MySQLDriver(BaseDriver):
             assert self.pool is not None
 
         receipt = self._receipt_handles.get(queue_name, receipt_handle)
-        if receipt is not None:
-            async with self.pool.acquire() as conn:
-                await conn.begin()
-                try:
-                    async with conn.cursor() as cursor:
-                        if self.keep_completed_tasks:
-                            await cursor.execute(
-                                f"""
-                                UPDATE {self.queue_table} SET status = 'completed', updated_at = NOW(6)
-                                WHERE id = %s AND locked_until = %s AND status = 'processing'
-                                """,
-                                receipt,
-                            )
-                        else:
-                            await cursor.execute(
-                                f"DELETE FROM {self.queue_table} WHERE id = %s AND locked_until = %s AND status = 'processing'",
-                                receipt,
-                            )
-                    await conn.commit()
-                except Exception:
-                    await conn.rollback()
-                    raise
-            self._receipt_handles.discard(queue_name, receipt_handle)
+        if receipt is None:
+            return
+
+        where = "WHERE id = %s AND locked_until = %s AND status = 'processing'"
+        if self.keep_completed_tasks:
+            query = (
+                f"UPDATE {self.queue_table} SET status = 'completed', updated_at = NOW(6) {where}"
+            )
+        else:
+            query = f"DELETE FROM {self.queue_table} {where}"
+
+        async with self.pool.acquire() as conn, conn.cursor() as cursor:
+            await cursor.execute(query, receipt)
+        self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def nack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Reject task for retry or move to dead letter queue.
@@ -419,7 +409,7 @@ class MySQLDriver(BaseDriver):
                                 f"DELETE FROM {self.queue_table} WHERE id = %s", (task_id,)
                             )
                 await conn.commit()
-            except Exception:
+            except BaseException:
                 await conn.rollback()
                 raise
 
@@ -478,7 +468,7 @@ class MySQLDriver(BaseDriver):
                             f"DELETE FROM {self.queue_table} WHERE id = %s", (task_id,)
                         )
                 await conn.commit()
-            except Exception:
+            except BaseException:
                 await conn.rollback()
                 raise
 
@@ -540,26 +530,17 @@ class MySQLDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        # depth = ready pending tasks
-        depth_q = f"SELECT COUNT(*) FROM {self.queue_table} WHERE queue_name=%s AND status='pending' AND available_at <= NOW(6) AND (locked_until IS NULL OR locked_until < NOW(6))"
-        processing_q = (
-            f"SELECT COUNT(*) FROM {self.queue_table} WHERE queue_name=%s AND status='processing'"
-        )
-        failed_q = f"SELECT COUNT(*) FROM {self.dead_letter_table} WHERE queue_name=%s"
-
-        async with self.pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(depth_q, (queue,))
-                depth_row = await cursor.fetchone()
-                depth = int(depth_row[0]) if depth_row else 0
-
-                await cursor.execute(processing_q, (queue,))
-                proc_row = await cursor.fetchone()
-                processing = int(proc_row[0]) if proc_row else 0
-
-                await cursor.execute(failed_q, (queue,))
-                failed_row = await cursor.fetchone()
-                failed_total = int(failed_row[0]) if failed_row else 0
+        query = f"""
+            SELECT COUNT(CASE WHEN status = 'pending' AND available_at <= NOW(6)
+                         AND (locked_until IS NULL OR locked_until < NOW(6)) THEN 1 END),
+                   COUNT(CASE WHEN status = 'processing' THEN 1 END),
+                   (SELECT COUNT(*) FROM {self.dead_letter_table} WHERE queue_name = %s)
+            FROM {self.queue_table}
+            WHERE queue_name = %s
+        """
+        async with self.pool.acquire() as conn, conn.cursor() as cursor:
+            await cursor.execute(query, (queue, queue))
+            depth, processing, failed_total = await cursor.fetchone()
 
         return {
             "name": queue,
@@ -590,21 +571,16 @@ class MySQLDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        pending_q = f"SELECT COUNT(*) FROM {self.queue_table} WHERE status='pending'"
-        processing_q = f"SELECT COUNT(*) FROM {self.queue_table} WHERE status='processing'"
-        failed_q = f"SELECT COUNT(*) FROM {self.dead_letter_table}"
-        total_q = f"SELECT COUNT(*) FROM {self.queue_table}"
-
-        async with self.pool.acquire() as conn:
-            async with conn.cursor() as cursor:
-                await cursor.execute(pending_q)
-                pending = (await cursor.fetchone())[0]
-                await cursor.execute(processing_q)
-                processing = (await cursor.fetchone())[0]
-                await cursor.execute(failed_q)
-                failed = (await cursor.fetchone())[0]
-                await cursor.execute(total_q)
-                total = (await cursor.fetchone())[0]
+        query = f"""
+            SELECT COUNT(CASE WHEN status = 'pending' THEN 1 END),
+                   COUNT(CASE WHEN status = 'processing' THEN 1 END),
+                   (SELECT COUNT(*) FROM {self.dead_letter_table}),
+                   COUNT(*)
+            FROM {self.queue_table}
+        """
+        async with self.pool.acquire() as conn, conn.cursor() as cursor:
+            await cursor.execute(query)
+            pending, processing, failed, total = await cursor.fetchone()
 
         return {
             "pending": int(pending),
@@ -745,7 +721,7 @@ class MySQLDriver(BaseDriver):
                     await cursor.execute(del_q, (row_id,))
                 await conn.commit()
                 return True
-            except Exception:
+            except BaseException:
                 await conn.rollback()
                 raise
 

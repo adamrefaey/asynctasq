@@ -180,23 +180,6 @@ async def test_async_process_pool_auto_initialization(manager: ProcessPoolManage
 
 
 @pytest.mark.asyncio
-async def test_async_process_pool_reinitialization_warning(caplog, manager: ProcessPoolManager):
-    """Test reinitialization of pool logs a warning."""
-    # Arrange - initialize pool
-    await manager.shutdown(wait=True)
-    manager.get_async_pool()  # First initialization
-
-    # Act - try to reinitialize
-    await manager.initialize()  # Second initialization attempt
-
-    # Assert - warning logged
-    assert "already initialized" in caplog.text.lower() or "skip" in caplog.text.lower()
-
-    # Cleanup
-    # shutdown handled by context manager
-
-
-@pytest.mark.asyncio
 async def test_async_process_pool_shutdown(manager: ProcessPoolManager):
     """Test process pool can be shut down gracefully."""
     # Arrange

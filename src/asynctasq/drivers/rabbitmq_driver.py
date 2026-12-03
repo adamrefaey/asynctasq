@@ -1,5 +1,7 @@
 import asyncio
+from copy import copy
 from dataclasses import dataclass, field
+import logging
 from math import isfinite
 import struct
 from time import time as current_time
@@ -20,6 +22,9 @@ import aiormq.exceptions as _aiormq_excs
 from ._receipts import DeliveryReceipts
 from .base_driver import BaseDriver
 
+logger = logging.getLogger(__name__)
+_DELAYED_BATCH_SIZE = 128
+
 
 @dataclass
 class RabbitMQDriver(BaseDriver):
@@ -36,7 +41,6 @@ class RabbitMQDriver(BaseDriver):
         - Reliable message delivery with persistent messages
         - Delayed task support using timestamp-based manual processing (no plugins needed)
         - Auto-reconnection with connect_robust for resilience
-        - Fair task distribution via prefetch_count=1
         - Message acknowledgments for reliable processing
         - Queue auto-creation on enqueue/dequeue operations
         - Polling support with configurable timeout
@@ -48,9 +52,9 @@ class RabbitMQDriver(BaseDriver):
         - Delayed task implementation: Timestamp-based manual processing
           - ready_at timestamp encoded as 8-byte double, prepended to message body
           - _process_delayed_tasks() checks timestamps on each dequeue
-          - Moves ready messages to main queue, requeues not-ready messages
-          - No RabbitMQ plugins required (per-message TTL doesn't auto-expire)
-        - Consumer prefetch: Set to 1 for fair distribution across workers
+          - Transfers due jobs and rotates large delayed backlogs in batches
+          - No RabbitMQ plugins required
+        - Worker concurrency limits outstanding deliveries fetched by polling
         - Auto-delete queues: False (persistent queues for reliability)
         - Durable queues: True (survive broker restarts)
         - Polling implementation: Manual loop with 100ms intervals (not blocking AMQP)
@@ -83,6 +87,9 @@ class RabbitMQDriver(BaseDriver):
     delayed_task_interval: float = 1.0  # Interval for background delayed task processing
     connection: AbstractRobustConnection | None = field(default=None, init=False, repr=False)
     channel: AbstractChannel | None = field(default=None, init=False, repr=False)
+    _connection_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
+    )
     _queues: dict[str, AbstractQueue] = field(default_factory=dict, init=False, repr=False)
     _delayed_queues: dict[str, AbstractQueue] = field(default_factory=dict, init=False, repr=False)
     _completed_queues: dict[str, AbstractQueue] = field(
@@ -93,9 +100,6 @@ class RabbitMQDriver(BaseDriver):
         default_factory=DeliveryReceipts, init=False, repr=False
     )
     _in_flight_per_queue: dict[str, int] = field(default_factory=dict, init=False, repr=False)
-    _delayed_task_locks: dict[str, asyncio.Lock] = field(
-        default_factory=dict, init=False, repr=False
-    )
     _delayed_queues_to_process: set[str] = field(default_factory=set, init=False, repr=False)
     _delayed_task_bg: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
 
@@ -105,72 +109,65 @@ class RabbitMQDriver(BaseDriver):
         Implementation:
             - Uses connect_robust for automatic reconnection and state recovery
             - Creates a single channel for all queue operations
-            - Sets QoS prefetch_count for fair task distribution
+            - Sets QoS prefetch_count for broker-pushed deliveries
             - Declares durable direct exchange for message routing
             - Idempotent: safe to call multiple times
 
         Raises:
             aio_pika.exceptions.AMQPConnectionError: If connection fails
         """
-        if self.connection is not None:
-            return
+        async with self._connection_lock:
+            if self.connection is not None:
+                return
 
-        url = urlsplit(self.url)
-        if url.scheme == "amqps" and any(
-            value != "0"
-            for value in parse_qs(url.query, keep_blank_values=True).get("no_verify_ssl", [])
-        ):
-            raise ValueError("amqps URLs require certificate and hostname verification")
-        connection = await aio_pika.connect_robust(self.url)
-        self.connection = connection
-        channel = await connection.channel()
-        self.channel = channel
+            url = urlsplit(self.url)
+            if url.scheme == "amqps" and any(
+                value != "0"
+                for value in parse_qs(url.query, keep_blank_values=True).get("no_verify_ssl", [])
+            ):
+                raise ValueError("amqps URLs require certificate and hostname verification")
 
-        # Set prefetch count for fair distribution
-        await channel.set_qos(prefetch_count=self.prefetch_count)
-
-        # Declare main exchange (direct exchange for routing)
-        exchange = await channel.declare_exchange(
-            self.exchange_name, aio_pika.ExchangeType.DIRECT, durable=True
-        )
-        self._delayed_exchange = exchange
+            connection = await aio_pika.connect_robust(self.url)
+            try:
+                channel = await connection.channel(on_return_raises=True)
+                await channel.set_qos(prefetch_count=self.prefetch_count)
+                exchange = await channel.declare_exchange(
+                    self.exchange_name, aio_pika.ExchangeType.DIRECT, durable=True
+                )
+            except BaseException:
+                try:
+                    await connection.close()
+                except Exception:
+                    logger.exception("Failed to close an incomplete RabbitMQ connection")
+                raise
+            self.channel = channel
+            self._delayed_exchange = exchange
+            self.connection = connection
 
     async def disconnect(self) -> None:
-        """Close connection and cleanup resources.
+        """Stop delayed processing and close the channel and connection."""
+        async with self._connection_lock:
+            background, self._delayed_task_bg = self._delayed_task_bg, None
+            if background is not None:
+                background.cancel()
+                await asyncio.gather(background, return_exceptions=True)
 
-        Implementation:
-            - Cancels background delayed task processor
-            - Waits for pending fire-and-forget acks
-            - Closes channel and connection gracefully
-            - Clears all cached queues and receipt handles
-            - Idempotent: safe to call multiple times
-        """
-        # Cancel background delayed task processor
-        if self._delayed_task_bg is not None and not self._delayed_task_bg.done():
-            self._delayed_task_bg.cancel()
+            self._queues.clear()
+            self._delayed_queues.clear()
+            self._completed_queues.clear()
+            self._delayed_exchange = None
+            self._receipt_handles.clear()
+            self._in_flight_per_queue.clear()
+            self._delayed_queues_to_process.clear()
+
+            channel, self.channel = self.channel, None
+            connection, self.connection = self.connection, None
             try:
-                await self._delayed_task_bg
-            except asyncio.CancelledError:
-                pass
-            self._delayed_task_bg = None
-
-        # Clear caches first to prevent stale references
-        self._queues.clear()
-        self._delayed_queues.clear()
-        self._completed_queues.clear()
-        self._delayed_exchange = None
-        self._receipt_handles.clear()
-        self._in_flight_per_queue.clear()
-        self._delayed_task_locks.clear()
-        self._delayed_queues_to_process.clear()
-
-        if self.channel is not None:
-            await self.channel.close()
-            self.channel = None
-
-        if self.connection is not None:
-            await self.connection.close()
-            self.connection = None
+                if channel is not None:
+                    await channel.close()
+            finally:
+                if connection is not None:
+                    await connection.close()
 
     async def _ensure_queue(self, queue_name: str) -> AbstractQueue:
         """Ensure queue exists and return it.
@@ -213,21 +210,9 @@ class RabbitMQDriver(BaseDriver):
         return queue
 
     async def _ensure_delayed_queue(self, queue_name: str) -> AbstractQueue:
-        """Ensure delayed queue exists for delayed message handling.
+        """Declare and cache the delayed queue and preserve existing messages.
 
-        Args:
-            queue_name: Name of the main queue (delayed queue name = "{queue_name}_delayed")
-
-        Returns:
-            AbstractQueue instance for the delayed queue
-
-        Implementation:
-            - Creates delayed queue named "{queue_name}_delayed"
-            - Handles precondition failures (queue exists with wrong args)
-            - On precondition failure: disconnects, deletes old queue, recreates
-            - Binds delayed queue to exchange for routing
-            - Caches queue for subsequent operations
-            - Auto-connects if channel not initialized
+        RabbitMQ rejects declarations with incompatible queue arguments.
         """
         delayed_queue_name = f"{queue_name}_delayed"
 
@@ -241,49 +226,15 @@ class RabbitMQDriver(BaseDriver):
         if delayed_queue_name in self._delayed_queues:
             return self._delayed_queues[delayed_queue_name]
 
-        # Create delayed queue with dead-letter exchange configuration
-        # Dead-letter exchange routes expired/delayed messages back to main queue
-        # If it fails due to precondition (wrong args from old implementation), delete and recreate
-        try:
-            delayed_queue = await self.channel.declare_queue(
-                delayed_queue_name,
-                durable=True,
-                auto_delete=False,
-                arguments={
-                    "x-dead-letter-exchange": self.exchange_name,
-                    "x-dead-letter-routing-key": queue_name,
-                },
-            )
-        except Exception as e:
-            # If queue exists with wrong arguments, we need to delete and recreate
-            error_str = str(e).lower()
-            if "precondition" in error_str or "inequivalent" in error_str:
-                # Channel is now closed due to the error, need to reconnect
-                await self.disconnect()
-                await self.connect()
-                assert self.channel is not None
-                assert self.connection is not None
-
-                # Delete the old queue with wrong arguments
-                try:
-                    # Use management HTTP API or just purge and try to delete via new channel
-                    temp_channel = await self.connection.channel()
-                    temp_queue = await temp_channel.get_queue(delayed_queue_name)
-                    await temp_queue.delete(if_unused=False, if_empty=False)
-                    await temp_channel.close()
-                except Exception:
-                    pass
-
-            # Try to create again with new channel
-            delayed_queue = await self.channel.declare_queue(
-                delayed_queue_name,
-                durable=True,
-                auto_delete=False,
-                arguments={
-                    "x-dead-letter-exchange": self.exchange_name,
-                    "x-dead-letter-routing-key": queue_name,
-                },
-            )
+        delayed_queue = await self.channel.declare_queue(
+            delayed_queue_name,
+            durable=True,
+            auto_delete=False,
+            arguments={
+                "x-dead-letter-exchange": self.exchange_name,
+                "x-dead-letter-routing-key": queue_name,
+            },
+        )
 
         # Bind delayed queue to exchange so we can route messages to it
         exchange = self._delayed_exchange
@@ -366,119 +317,44 @@ class RabbitMQDriver(BaseDriver):
             - All messages use PERSISTENT delivery mode for durability
             - current_attempt and max_attempts are tracked in serialized task, not in RabbitMQ
         """
-        if self.channel is None:
-            await self.connect()
-            assert self.channel is not None
-            assert self._delayed_exchange is not None
+        await self._ensure_queue(queue_name)
+        routing_key = queue_name
+        if delay_seconds > 0:
+            await self._ensure_delayed_queue(queue_name)
+            routing_key = f"{queue_name}_delayed"
+            task_data = struct.pack("d", current_time() + delay_seconds) + task_data
 
-        message = aio_pika.Message(
-            body=task_data,
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,  # Make message persistent
+        assert self._delayed_exchange is not None
+        await self._delayed_exchange.publish(
+            aio_pika.Message(body=task_data, delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
+            routing_key=routing_key,
         )
 
-        if delay_seconds > 0:
-            # Ensure both delayed queue and main queue exist
-            # Main queue must exist for routing to work
-            await self._ensure_queue(queue_name)
-            await self._ensure_delayed_queue(queue_name)
-
-            # Store ready_at timestamp in message body
-            # RabbitMQ's per-message TTL doesn't auto-expire without consumers
-            # So we use manual timestamp checking
-            ready_at = current_time() + delay_seconds
-            ready_at_bytes = struct.pack("d", ready_at)
-            delayed_body = ready_at_bytes + task_data
-
-            message = aio_pika.Message(
-                body=delayed_body,
-                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-            )
-
-            # Publish to delayed queue
-            delayed_queue_name = f"{queue_name}_delayed"
-            assert self._delayed_exchange is not None
-            await self._delayed_exchange.publish(message, routing_key=delayed_queue_name)
-        else:
-            # Ensure queue exists and is bound before publishing immediate tasks
-            await self._ensure_queue(queue_name)
-            # Publish directly to main exchange
-            assert self._delayed_exchange is not None
-            await self._delayed_exchange.publish(message, routing_key=queue_name)
-
     async def dequeue(self, queue_name: str, poll_seconds: int = 0) -> bytes | None:
-        """Retrieve next task from queue.
-
-        Args:
-            queue_name: Name of the queue
-            poll_seconds: Seconds to poll for task (0 = non-blocking)
-
-        Returns:
-            Serialized task data (bytes) or None if queue empty
-
-        Implementation:
-            - Ensures queue exists and is properly bound to exchange
-            - Non-blocking (poll_seconds=0):
-              - Uses queue.get(fail=False) for immediate retrieval
-              - Returns None immediately if no message available
-            - Polling (poll_seconds > 0):
-              - Manual loop with 100ms poll interval
-              - Checks deadline on each iteration
-              - Returns None when deadline exceeded
-            - Stores message in _receipt_handles dict keyed by queue name and task data
-              for subsequent ack/nack operations
-            - Returns task_data bytes (not the message object)
-            - Delayed tasks appear when background processor moves them from delayed queue
-              (call start_delayed_processor() to enable background processing, or they will
-              be processed inline as a fallback)
-        """
-        if self.channel is None:
-            await self.connect()
-            assert self.channel is not None
-
-        # Process delayed tasks: use background task if running, else inline fallback
-        # This ensures delayed tasks work even if start_delayed_processor() wasn't called
-        if queue_name not in self._delayed_queues_to_process:
-            # Background processor not active for this queue - process inline
-            await self._process_delayed_tasks(queue_name)
-
-        # Ensure queue exists and is bound
+        """Claim a ready delivery, polling until the deadline if requested."""
         queue = await self._ensure_queue(queue_name)
-
-        # For non-blocking, use queue.get() directly
-        if poll_seconds == 0:
-            message = await queue.get(fail=False)
-            if message is None:
-                return None
-
-            # Store message for ack/nack
-            task_data = self._receipt_handles.add(queue_name, message.body, message)
-            # Track in-flight message for this queue
-            self._in_flight_per_queue[queue_name] = self._in_flight_per_queue.get(queue_name, 0) + 1
-            return task_data
-
-        # For polling, use manual loop with short intervals
-        # Note: queue.get(timeout=..., fail=False) doesn't wait when fail=False
-        deadline = current_time() + poll_seconds
-        poll_interval = 0.1  # Poll every 100ms
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        deadline = now + poll_seconds
+        next_scan = now
 
         while True:
-            # Try to get message (non-blocking)
+            if now >= next_scan and queue_name not in self._delayed_queues_to_process:
+                await self._process_delayed_tasks(queue_name)
+                next_scan = loop.time() + self.delayed_task_interval
+
             message = await queue.get(fail=False)
             if message is not None:
-                # Store message for ack/nack
-                task_data = self._receipt_handles.add(queue_name, message.body, message)
-                # Track in-flight message for this queue
                 self._in_flight_per_queue[queue_name] = (
                     self._in_flight_per_queue.get(queue_name, 0) + 1
                 )
-                return task_data
+                return self._receipt_handles.add(queue_name, message.body, message)
 
-            # Check if we've exceeded the deadline
-            if current_time() >= deadline:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 return None
-
-            # Sleep before next poll
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(min(0.1, remaining))
+            now = loop.time()
 
     async def ack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Acknowledge successful task processing.
@@ -513,12 +389,7 @@ class RabbitMQDriver(BaseDriver):
                     )
 
             await message.ack()
-            self._receipt_handles.discard(queue_name, receipt_handle)
-            # Decrement in-flight counter
-            if queue_name in self._in_flight_per_queue:
-                self._in_flight_per_queue[queue_name] = max(
-                    0, self._in_flight_per_queue[queue_name] - 1
-                )
+            self._forget_receipt(queue_name, receipt_handle)
 
     def start_delayed_processor(self, queue_name: str) -> None:
         """Start background processor for delayed tasks (called by Worker on startup).
@@ -535,9 +406,6 @@ class RabbitMQDriver(BaseDriver):
 
     async def _delayed_task_loop(self) -> None:
         """Background loop that periodically processes delayed tasks for all registered queues."""
-        import logging
-
-        logger = logging.getLogger(__name__)
         while True:
             try:
                 await asyncio.sleep(self.delayed_task_interval)
@@ -545,7 +413,7 @@ class RabbitMQDriver(BaseDriver):
                     try:
                         await self._process_delayed_tasks(queue_name)
                     except Exception as e:
-                        logger.warning(f"Error processing delayed tasks for {queue_name}: {e}")
+                        logger.warning("Error processing delayed tasks for %s: %s", queue_name, e)
             except asyncio.CancelledError:
                 break
 
@@ -569,12 +437,7 @@ class RabbitMQDriver(BaseDriver):
         if message is not None:
             # Reject and requeue
             await message.nack(requeue=True)
-            self._receipt_handles.discard(queue_name, receipt_handle)
-            # Decrement in-flight counter
-            if queue_name in self._in_flight_per_queue:
-                self._in_flight_per_queue[queue_name] = max(
-                    0, self._in_flight_per_queue[queue_name] - 1
-                )
+            self._forget_receipt(queue_name, receipt_handle)
 
     async def mark_failed(self, queue_name: str, receipt_handle: bytes) -> None:
         """Mark task as permanently failed (acknowledge without requeue).
@@ -601,25 +464,28 @@ class RabbitMQDriver(BaseDriver):
         if message is not None:
             # Acknowledge (remove from queue without requeue)
             await message.ack()
-            self._receipt_handles.discard(queue_name, receipt_handle)
-            # Decrement in-flight counter
-            if queue_name in self._in_flight_per_queue:
-                self._in_flight_per_queue[queue_name] = max(
-                    0, self._in_flight_per_queue[queue_name] - 1
-                )
+            self._forget_receipt(queue_name, receipt_handle)
+
+    async def _abandon_receipt(self, queue_name: str, receipt_handle: bytes) -> None:
+        message = self._receipt_handles.get(queue_name, receipt_handle)
+        try:
+            if message is not None and not message.processed:
+                await message.nack(requeue=True)
+        finally:
+            self._forget_receipt(queue_name, receipt_handle)
+
+    def _forget_receipt(self, queue_name: str, receipt_handle: bytes) -> bool:
+        removed = super()._forget_receipt(queue_name, receipt_handle)
+        if removed and (count := self._in_flight_per_queue.get(queue_name, 0)) > 0:
+            self._in_flight_per_queue[queue_name] = count - 1
+        return removed
 
     async def purge_queue(self, queue_name: str) -> None:
-        """Purge both main and delayed queues for a given queue name."""
-        if self.channel is None:
-            await self.connect()
-        # Purge main queue
+        """Purge ready and delayed messages, including queues created by other clients."""
         queue = await self._ensure_queue(queue_name)
+        delayed_queue = await self._ensure_delayed_queue(queue_name)
         await queue.purge()
-        # Purge delayed queue if exists
-        delayed_queue_name = f"{queue_name}_delayed"
-        if delayed_queue_name in self._delayed_queues:
-            delayed_queue = self._delayed_queues[delayed_queue_name]
-            await delayed_queue.purge()
+        await delayed_queue.purge()
 
     async def get_queue_size(
         self,
@@ -682,84 +548,49 @@ class RabbitMQDriver(BaseDriver):
         return size
 
     async def _process_delayed_tasks(self, queue_name: str) -> None:
-        """Process delayed tasks that are ready.
+        """Promote due messages and rotate a bounded batch through large backlogs."""
+        delayed_queue = await self._ensure_delayed_queue(queue_name)
+        state = await delayed_queue.declare()
+        count = state.message_count or 0
+        rotate = count > _DELAYED_BATCH_SIZE
+        unsettled: list[AbstractIncomingMessage] = []
+        try:
+            for _ in range(min(count, _DELAYED_BATCH_SIZE)):
+                message = await delayed_queue.get(fail=False)
+                if message is None:
+                    break
+                unsettled.append(message)
 
-        Manually checks timestamps and moves ready messages to main queue.
-        This is needed because RabbitMQ's per-message TTL doesn't automatically
-        expire messages without active consumers on the queue.
-
-        Args:
-            queue_name: Name of the main queue (delayed queue = "{queue_name}_delayed")
-
-        Implementation:
-            - Returns early if delayed queue doesn't exist (no delayed tasks)
-            - Processes all messages in delayed queue:
-              1. Gets message from delayed queue (non-blocking)
-              2. Extracts ready_at timestamp from first 8 bytes (struct.unpack)
-              3. Extracts task_data from remaining bytes
-              4. If ready_at <= current_time:
-                 - Publishes task_data to main queue (persistent message)
-                 - Acknowledges delayed message (removes from delayed queue)
-              5. If ready_at > current_time:
-                 - Stores message for requeuing
-            - Requeues not-ready messages via nack(requeue=True)
-            - Handles malformed messages (< 8 bytes) by acking them (removes)
-            - Called automatically before each dequeue operation
-        """
-        delayed_queue_name = f"{queue_name}_delayed"
-
-        # If delayed queue doesn't exist yet, nothing to process
-        if delayed_queue_name not in self._delayed_queues:
-            return
-
-        if self.channel is None or self._delayed_exchange is None:
-            await self.connect()
-            assert self.channel is not None
-            assert self._delayed_exchange is not None
-
-        # Get the delayed queue
-        delayed_queue = self._delayed_queues[delayed_queue_name]
-
-        # Process all messages in delayed queue
-        now = current_time()
-        messages_to_requeue = []
-
-        while True:
-            # Get message from delayed queue (non-blocking)
-            message = await delayed_queue.get(fail=False)
-            if message is None:
-                break
-
-            # Extract ready_at timestamp (first 8 bytes)
-            if len(message.body) <= 8:
-                # Malformed message, ack to remove
+                body = message.body
+                if len(body) > 8:
+                    ready_at = struct.unpack("d", body[:8])[0]
+                    if isfinite(ready_at):
+                        due = ready_at <= current_time()
+                        if not due and not rotate:
+                            continue
+                        exchange = self._delayed_exchange
+                        assert exchange is not None
+                        outbound = (
+                            aio_pika.Message(
+                                body=body[8:], delivery_mode=aio_pika.DeliveryMode.PERSISTENT
+                            )
+                            if due
+                            else copy(message)
+                        )
+                        await exchange.publish(
+                            outbound, routing_key=queue_name if due else f"{queue_name}_delayed"
+                        )
                 await message.ack()
-                continue
-
-            ready_at = struct.unpack("d", message.body[:8])[0]
-            task_data = message.body[8:]
-            if not isfinite(ready_at):
-                await message.ack()
-                continue
-
-            # Check if ready
-            if now >= ready_at:
-                # Move to main queue
-                await self._delayed_exchange.publish(
-                    aio_pika.Message(
-                        body=task_data,
-                        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-                    ),
-                    routing_key=queue_name,
-                )
-                await message.ack()
-            else:
-                # Not ready, requeue
-                messages_to_requeue.append(message)
-
-        # Requeue not-ready messages
-        for message in messages_to_requeue:
-            await message.nack(requeue=True)
+                unsettled.pop()
+        finally:
+            for message in unsettled:
+                if not message.processed:
+                    try:
+                        await message.nack(requeue=True)
+                    except Exception:
+                        logger.warning(
+                            "Failed to release a delayed RabbitMQ message", exc_info=True
+                        )
 
     async def get_queue_stats(self, queue: str) -> dict[str, Any]:
         """Get real-time statistics for a specific queue.

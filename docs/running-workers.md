@@ -119,17 +119,14 @@ if __name__ == "__main__":
 
 **Worker Behavior:**
 
-1. **Polling Loop:** Continuously checks queues until stopped
-2. **Round-Robin:** Processes queues in priority order (first = highest priority)
-3. **Concurrency Control:** Tracks active tasks, respects concurrency limit
-4. **Fair Distribution:** Polls all queues before repeating first queue
-5. **Sleep on Empty:** 100ms sleep when no tasks available (prevents CPU spinning)
-6. **Graceful Shutdown:** SIGTERM/SIGINT wait for in-flight tasks to complete
+Workers check queues in the given order, starting with the highest priority on each fetch. They claim work only when an execution slot is available. With `max_tasks` set, the worker reserves enough slots to stay within the terminal task limit. Only terminal outcomes count toward the limit. A limit of zero skips polling.
+
+Workers pause briefly when queues are empty. Workers subscribed to a single SQS queue also wait up to one second per receive, so newly available work can arrive during that request.
 
 **Testing/Batch Mode:**
 
 ```python
-# Process exactly 10 tasks then exit
+# Exit after 10 tasks reach a terminal outcome
 worker = Worker(
     queue_driver=driver,
     queues=['default'],
@@ -168,14 +165,13 @@ uv run asynctasq worker --queues low-priority,batch --concurrency 5
 
 ## Graceful Shutdown
 
-Workers handle `SIGTERM` and `SIGINT` signals for clean shutdown:
+Workers on the main thread handle `SIGTERM` and `SIGINT` for clean shutdown. Embedded applications that manage their own signals can use `await worker.start(handle_signals=False)` and cancel the worker task during application shutdown. Cancellation gives an in-progress fetch up to five seconds to return and settle its delivery before the worker drains active tasks.
 
 **Shutdown Process:**
 
-1. **Stop accepting new tasks** – No new tasks dequeued from driver
-2. **Wait for completion** – Currently processing tasks finish naturally
-3. **Disconnect** – Driver connections closed cleanly
-4. **Exit** – Process terminates gracefully
+1. Stop claiming work and return any delivery claimed while shutdown was starting.
+2. Wait for in-flight tasks to settle.
+3. Flush buffered monitoring events and close worker-owned resources.
 
 **Trigger Shutdown:**
 
@@ -239,11 +235,11 @@ After exceeding `max_attempts`, failed tasks move to a dead letter queue (Postgr
 
 **Crash Recovery (Visibility Timeout):**
 
-PostgreSQL, MySQL, and SQS make in-flight jobs available again after their [visibility timeout](configuration.md#visibility-timeout-warning) expires. RabbitMQ requeues unacknowledged jobs when the consumer's channel or connection closes. Redis retains in-flight jobs in the processing list for [manual recovery](queue-drivers.md#redis-driver).
+Redis, PostgreSQL, MySQL, and SQS make expired deliveries eligible for redelivery after the [visibility timeout](configuration.md#visibility-timeout-warning). If RabbitMQ settlement fails, the worker tries to requeue the delivery on the open channel. RabbitMQ requeues unacknowledged jobs when the consumer's channel or connection closes.
 
 **Task Timeout:**
 
-Prevent tasks from running indefinitely:
+An execution timeout limits how long the worker waits for a task. Code already running in a thread or subprocess may continue after the wait times out. Retries may overlap that work, so make its side effects idempotent.
 
 ```python
 @task(timeout=300)  # 5 minutes
@@ -254,7 +250,7 @@ async def api_call():
 
 **Health Monitoring:**
 
-Workers emit events for monitoring:
+Workers emit events for monitoring. Task events use a buffer of 1,024 pending events per event loop. Excess events are dropped when an emitter falls behind. Queue delivery and settlement continue.
 
 - `worker_online` - Worker started
 - `worker_heartbeat` - Periodic health check (default: every 60s)

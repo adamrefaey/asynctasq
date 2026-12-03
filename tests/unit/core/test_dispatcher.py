@@ -10,6 +10,7 @@ Testing Strategy:
 """
 
 # from dataclasses import replace
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -724,7 +725,7 @@ class TestGetDispatcher:
             assert result == mock_dispatcher
             mock_create.assert_called_once_with("redis", mock_config)
             mock_dispatcher_class.assert_called_once_with(mock_driver)
-            mock_event_init.assert_called_once()
+            mock_event_init.assert_not_called()
 
     def test_get_dispatcher_with_base_driver_instance(self) -> None:
         # Arrange
@@ -889,6 +890,31 @@ class TestGetDispatcher:
 class TestCleanup:
     """Test cleanup() function."""
 
+    def test_closing_one_event_loop_leaves_the_other_dispatcher_open(self) -> None:
+        from asynctasq.core.dispatcher import _dispatchers
+
+        _dispatchers.clear()
+        first_driver, second_driver = AsyncMock(spec=BaseDriver), AsyncMock(spec=BaseDriver)
+
+        async def get_default() -> Dispatcher:
+            return get_dispatcher()
+
+        with (
+            patch(
+                "asynctasq.core.dispatcher.DriverFactory.create",
+                side_effect=[first_driver, second_driver],
+            ),
+            asyncio.Runner() as first,
+        ):
+            first_dispatcher = first.run(get_default())
+            with asyncio.Runner() as second:
+                assert second.run(get_default()).driver is second_driver
+            second_driver.disconnect.assert_awaited_once()
+            first_driver.disconnect.assert_not_awaited()
+            assert first.run(get_default()) is first_dispatcher
+
+        first_driver.disconnect.assert_awaited_once()
+
     @mark.asyncio
     async def test_cleanup_with_no_dispatchers_returns_early(self) -> None:
         # Arrange - ensure _dispatchers is empty
@@ -909,10 +935,10 @@ class TestCleanup:
         _dispatchers.clear()
         driver1 = AsyncMock(spec=BaseDriver)
         driver2 = AsyncMock(spec=BaseDriver)
-        dispatcher1 = MagicMock(spec=Dispatcher)
-        dispatcher2 = MagicMock(spec=Dispatcher)
-        _dispatchers["driver1"] = (dispatcher1, driver1)
-        _dispatchers["driver2"] = (dispatcher2, driver2)
+        dispatcher1 = get_dispatcher(driver1)
+        dispatcher2 = get_dispatcher(driver2)
+        dispatcher1._driver_cache["driver2"] = driver2
+        dispatcher2._driver_cache["other"] = other = AsyncMock(spec=BaseDriver)
 
         # Act
         await cleanup()
@@ -920,7 +946,26 @@ class TestCleanup:
         # Assert
         driver1.disconnect.assert_called_once()
         driver2.disconnect.assert_called_once()
+        other.disconnect.assert_awaited_once()
         assert len(_dispatchers) == 0
+
+    @mark.asyncio
+    async def test_direct_dispatcher_closes_created_overrides_and_leaves_primary_open(self) -> None:
+        primary, override = AsyncMock(spec=BaseDriver), AsyncMock(spec=BaseDriver)
+        dispatcher = Dispatcher(primary)
+        task = ConcreteTask()
+        task.config["driver"] = "redis"
+
+        with (
+            patch("asynctasq.core.dispatcher.DriverFactory.create", return_value=override),
+            patch.object(dispatcher._task_serializer, "serialize", return_value=b"task"),
+        ):
+            await dispatcher.dispatch(task)
+            await cleanup()
+
+        override.enqueue.assert_awaited_once()
+        override.disconnect.assert_awaited_once()
+        primary.disconnect.assert_not_awaited()
 
     @mark.asyncio
     async def test_cleanup_handles_disconnect_errors_gracefully(self) -> None:
@@ -931,10 +976,8 @@ class TestCleanup:
         driver1 = AsyncMock(spec=BaseDriver)
         driver1.disconnect.side_effect = Exception("Connection error")
         driver2 = AsyncMock(spec=BaseDriver)
-        dispatcher1 = MagicMock(spec=Dispatcher)
-        dispatcher2 = MagicMock(spec=Dispatcher)
-        _dispatchers["driver1"] = (dispatcher1, driver1)
-        _dispatchers["driver2"] = (dispatcher2, driver2)
+        get_dispatcher(driver1)
+        get_dispatcher(driver2)
 
         # Act
         await cleanup()
@@ -952,8 +995,7 @@ class TestCleanup:
 
         _dispatchers.clear()
         driver = AsyncMock(spec=BaseDriver)
-        dispatcher = MagicMock(spec=Dispatcher)
-        _dispatchers["test"] = (dispatcher, driver)
+        get_dispatcher(driver)
 
         # Act
         await cleanup()
@@ -969,8 +1011,7 @@ class TestCleanup:
 
         _dispatchers.clear()
         driver = AsyncMock(spec=BaseDriver)
-        dispatcher = MagicMock(spec=Dispatcher)
-        _dispatchers["test"] = (dispatcher, driver)
+        get_dispatcher(driver)
 
         # Act
         await cleanup()

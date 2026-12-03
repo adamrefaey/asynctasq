@@ -82,10 +82,12 @@ class SyncProcessTask(BaseTask):
         Any
             Result from the execute() method executed in a subprocess
         """
-        import asyncio
 
         from asynctasq.config import Config
-        from asynctasq.tasks.infrastructure.process_pool_manager import get_default_manager
+        from asynctasq.tasks.infrastructure.process_pool_manager import (
+            get_default_manager,
+            run_in_process_pool,
+        )
         from asynctasq.tasks.services.serializer import TaskSerializer
         from asynctasq.tasks.utils.execution_helpers import _sync_process_task_worker
 
@@ -93,9 +95,10 @@ class SyncProcessTask(BaseTask):
         if task_modules is None:
             task_modules = Config.get().task_modules
         serialized_task = TaskSerializer._for_local_process().serialize(self)
-        pool = get_default_manager().get_sync_pool()
-        return await asyncio.get_running_loop().run_in_executor(
-            pool, _sync_process_task_worker, serialized_task, type(self), task_modules
+        manager = get_default_manager()
+        pool = manager.get_sync_pool()
+        return await run_in_process_pool(
+            manager, pool, _sync_process_task_worker, serialized_task, type(self), task_modules
         )
 
     @abstractmethod

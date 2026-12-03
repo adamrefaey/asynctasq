@@ -20,11 +20,13 @@ class DeliveryReceipts[T]:
         entry = self._entries.get(id(body))
         return entry[2] if entry is not None and entry[0] == queue else None
 
-    def discard(self, queue: str, body: bytes) -> None:
+    def discard(self, queue: str, body: bytes) -> bool:
         key = id(body)
         entry = self._entries.get(key)
         if entry is not None and entry[0] == queue:
             del self._entries[key]
+            return True
+        return False
 
     def clear(self) -> None:
         self._entries.clear()

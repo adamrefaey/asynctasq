@@ -290,26 +290,9 @@ class TestWorkerRun:
         worker._running = True
         worker._tasks_processed = 0
 
-        # Mock _fetch_task to return None and stop the loop after first iteration
-        # Note: max_tasks=0 has a bug in the implementation where the condition
-        # "self.max_tasks and self._tasks_processed >= self.max_tasks" fails
-        # because 0 is falsy. This test documents the current behavior.
-        call_count = 0
+        await worker._run()
 
-        async def fetch_side_effect():
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # After first check, stop the loop to prevent infinite loop
-                worker._running = False
-            return None
-
-        with patch.object(worker, "_fetch_task", side_effect=fetch_side_effect):
-            # Act
-            await worker._run()
-
-        # Assert
-        # Should exit without processing any tasks
+        mock_driver.dequeue.assert_not_awaited()
         assert worker._tasks_processed == 0
 
     @mark.asyncio
@@ -512,6 +495,165 @@ class TestWorkerRun:
         # Exception should propagate through _fetch_task to _run
         with raises(RuntimeError, match="Driver error"):
             await worker._run()
+
+
+@mark.unit
+class TestWorkerDeliveryLifecycle:
+    @mark.asyncio
+    async def test_finite_worker_respects_terminal_task_limit(self) -> None:
+        limit = 3
+        driver = AsyncMock(spec=BaseDriver)
+        driver.dequeue.return_value = b"delivery"
+        worker = Worker(queue_driver=driver, concurrency=8, max_tasks=limit)
+
+        async def complete(body: bytes, queue: str) -> None:
+            await asyncio.sleep(0)
+            worker._tasks_processed += 1
+
+        with patch.object(worker, "_process_task", side_effect=complete):
+            await worker.start(handle_signals=False)
+
+        assert driver.dequeue.await_count == limit
+        assert worker.get_health_status()["tasks_processed"] == limit
+
+    @mark.asyncio
+    async def test_delivery_claimed_during_shutdown_is_returned(self) -> None:
+        driver = AsyncMock(spec=BaseDriver)
+        worker = Worker(queue_driver=driver)
+
+        async def dequeue(queue: str) -> bytes:
+            worker._handle_shutdown()
+            return b"delivery"
+
+        driver.dequeue.side_effect = dequeue
+        await worker.start(handle_signals=False)
+        driver.nack.assert_awaited_once_with("default", b"delivery")
+
+    @mark.asyncio
+    async def test_cancellation_during_dequeue_returns_the_claimed_delivery(self) -> None:
+        driver = AsyncMock(spec=BaseDriver)
+        worker = Worker(queue_driver=driver)
+        claimed = asyncio.Event()
+        return_receipt = asyncio.Event()
+
+        async def dequeue(queue: str) -> bytes:
+            claimed.set()
+            await return_receipt.wait()
+            return b"receipt"
+
+        driver.dequeue.side_effect = dequeue
+        with patch.object(worker, "_process_task", new_callable=AsyncMock) as process:
+            task = asyncio.create_task(worker.start(handle_signals=False))
+            await claimed.wait()
+            task.cancel()
+            await asyncio.sleep(0)
+            return_receipt.set()
+            with raises(asyncio.CancelledError):
+                await task
+
+        driver.nack.assert_awaited_once_with("default", b"receipt")
+        process.assert_not_awaited()
+        driver.disconnect.assert_awaited_once()
+
+    @mark.asyncio
+    async def test_connection_failure_releases_worker_resources(self) -> None:
+        driver = AsyncMock(spec=BaseDriver)
+        driver.connect.side_effect = ConnectionError("startup failed")
+        worker = Worker(queue_driver=driver)
+
+        with raises(ConnectionError, match="startup failed"):
+            await worker.start(handle_signals=False)
+
+        driver.disconnect.assert_awaited_once()
+        assert not worker._started
+
+    @mark.asyncio
+    async def test_shared_driver_stays_open_until_the_last_worker_stops(self) -> None:
+        driver = AsyncMock(spec=BaseDriver)
+        first = Worker(queue_driver=driver, max_tasks=0)
+        second = Worker(queue_driver=driver)
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def hold_worker() -> None:
+            started.set()
+            await finish.wait()
+
+        with patch.object(second, "_run", side_effect=hold_worker):
+            task = asyncio.create_task(second.start(handle_signals=False))
+            try:
+                await started.wait()
+                await first.start(handle_signals=False)
+                driver.disconnect.assert_not_awaited()
+            finally:
+                finish.set()
+                await task
+
+        driver.disconnect.assert_awaited_once()
+
+    @mark.asyncio
+    @mark.parametrize("first_to_close", ["dispatcher", "worker"])
+    async def test_shared_driver_stays_open_until_worker_and_dispatcher_release_it(
+        self, first_to_close: str
+    ) -> None:
+        from asynctasq.core.dispatcher import cleanup, get_dispatcher
+
+        driver = AsyncMock(spec=BaseDriver)
+        get_dispatcher(driver)
+        worker = Worker(queue_driver=driver)
+        ready, finish = asyncio.Event(), asyncio.Event()
+
+        async def hold_worker() -> None:
+            ready.set()
+            await finish.wait()
+
+        with patch.object(worker, "_run", side_effect=hold_worker):
+            task = asyncio.create_task(worker.start(handle_signals=False))
+            await ready.wait()
+            try:
+                if first_to_close == "dispatcher":
+                    await cleanup()
+                else:
+                    finish.set()
+                    await task
+                driver.disconnect.assert_not_awaited()
+            finally:
+                finish.set()
+                await task
+                await cleanup()
+
+        driver.disconnect.assert_awaited_once()
+
+    @mark.asyncio
+    async def test_failed_acknowledgment_releases_the_workers_receipt(self) -> None:
+        from asynctasq.drivers.postgres_driver import PostgresDriver
+
+        driver = PostgresDriver()
+        pool = AsyncMock()
+        pool.execute.side_effect = ConnectionError("connection lost")
+        driver.pool = pool
+        worker = Worker(queue_driver=driver)
+        receipt = driver._receipt_handles.add("default", b"delivery", (1, datetime.now(UTC)))
+
+        await worker._ack("default", receipt, "job-1")
+
+        pool.execute.assert_awaited_once()
+        assert driver._receipt_handles.get("default", receipt) is None
+
+    @mark.asyncio
+    async def test_transport_failure_retries_before_claiming(self) -> None:
+        driver = AsyncMock(spec=BaseDriver)
+        driver.dequeue.side_effect = [ConnectionError("temporary"), b"delivery"]
+        worker = Worker(queue_driver=driver, max_tasks=1)
+
+        async def complete(body: bytes, queue: str) -> None:
+            worker._tasks_processed += 1
+
+        with patch.object(worker, "_process_task", side_effect=complete):
+            await worker.start(handle_signals=False)
+
+        assert driver.dequeue.await_count == 2
+        assert worker.get_health_status()["tasks_processed"] == 1
 
 
 @mark.unit
@@ -792,11 +934,10 @@ class TestWorkerProcessTask:
         # Assert
         # Task should still be marked as processed despite ack error
         assert worker._tasks_processed == 1
-        # Should log error about ack failure
-        error_calls = [str(call) for call in mock_logger.error.call_args_list]
-        assert any("Failed to acknowledge" in str(call) for call in error_calls)
-        # Should log exception
-        assert mock_logger.exception.called
+        assert any(
+            "Failed to acknowledge" in call.args[0] and call.kwargs.get("exc_info") is True
+            for call in mock_logger.error.call_args_list
+        )
 
     @mark.asyncio
     async def test_process_task_handles_attribute_error_during_deserialization(self) -> None:
@@ -2050,30 +2191,11 @@ class TestWorkerEventEmission:
 
     @mark.asyncio
     async def test_start_emits_worker_online_event(self) -> None:
-        # Arrange
-        mock_driver = AsyncMock(spec=BaseDriver)
-        worker = Worker(
-            queue_driver=mock_driver,
-            queues=["queue1", "queue2"],
-        )
+        worker = Worker(queue_driver=AsyncMock(spec=BaseDriver), max_tasks=0)
+        with patch.object(EventRegistry, "emit_nowait") as emit:
+            await worker.start(handle_signals=False)
 
-        async def stop_immediately():
-            await asyncio.sleep(0.01)
-            worker._running = False
-
-        # Act
-        with patch.object(worker, "_run", new_callable=AsyncMock):
-            with patch.object(EventRegistry, "emit", new_callable=AsyncMock) as mock_emit:
-                start_task = asyncio.create_task(worker.start())
-                stop_task = asyncio.create_task(stop_immediately())
-                await asyncio.gather(start_task, stop_task, return_exceptions=True)
-
-        # Assert
-        emit_calls = mock_emit.call_args_list
-        assert len(emit_calls) >= 1
-        first_call = emit_calls[0]
-        event = first_call[0][0]
-        assert event.event_type == EventType.WORKER_ONLINE
+        assert emit.call_args.args[0].event_type == EventType.WORKER_ONLINE
 
     @mark.asyncio
     async def test_process_task_emits_task_started_event(self) -> None:
@@ -2090,7 +2212,10 @@ class TestWorkerEventEmission:
 
         with patch.object(worker, "_deserialize_task", return_value=task):
             with patch.object(worker._task_executor, "execute", new_callable=AsyncMock):
-                with patch.object(EventRegistry, "emit_nowait") as mock_emit:
+                with (
+                    patch.object(EventRegistry, "_disabled", False),
+                    patch.object(EventRegistry, "emit_nowait") as mock_emit,
+                ):
                     # Act
                     await worker._process_task(b"task_data", "test_queue")
 
@@ -2116,7 +2241,10 @@ class TestWorkerEventEmission:
 
         with patch.object(worker, "_deserialize_task", return_value=task):
             with patch.object(worker._task_executor, "execute", new_callable=AsyncMock):
-                with patch.object(EventRegistry, "emit_nowait") as mock_emit:
+                with (
+                    patch.object(EventRegistry, "_disabled", False),
+                    patch.object(EventRegistry, "emit_nowait") as mock_emit,
+                ):
                     # Act
                     await worker._process_task(b"task_data", "test_queue")
 

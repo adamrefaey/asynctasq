@@ -45,7 +45,17 @@ class Dispatcher:
         self.event_emitter = None
         self._driver_cache: dict[str, BaseDriver] = {}  # Cache for driver overrides
         self._config = config
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
+        self._owns_driver = False
         self._task_serializer = TaskSerializer(self.serializer, config=config or Config.get())
+
+    def _attach(self, loop: asyncio.AbstractEventLoop, key: str | int | None) -> None:
+        from asynctasq import _register_cleanup_hooks
+
+        _register_cleanup_hooks(loop)
+        if key is not None:
+            self._owner_loop = loop
+            _dispatchers[(loop, key)] = self
 
     def _get_driver(self, task: "BaseTask") -> BaseDriver:
         """Get the appropriate driver for this task.
@@ -91,11 +101,9 @@ class Dispatcher:
         Returns:
             Task ID (UUID string)
         """
-        # Ensure cleanup hooks are registered for the current event loop
-        # This handles the case where asynctasq.init() was called before the loop started
-        from asynctasq import ensure_cleanup_registered
-
-        await ensure_cleanup_registered()
+        loop = asyncio.get_running_loop()
+        if self._owner_loop is not None and self._owner_loop is not loop:
+            raise RuntimeError("This dispatcher is in use on another event loop")
 
         # Generate task ID
         task_id = str(uuid.uuid4())
@@ -111,6 +119,8 @@ class Dispatcher:
 
         # Get driver and serialize task
         driver = self._get_driver(task)
+        if self._owner_loop is None:
+            self._attach(loop, id(self) if self._owns_driver or self._driver_cache else None)
         driver_type = driver.__class__.__name__
         serialized_task = self._task_serializer.serialize(task, queue_name=target_queue)
 
@@ -129,96 +139,117 @@ class Dispatcher:
             max_attempts,
         )
 
-        # Emit task_enqueued event via global emitters
-        await EventRegistry.emit(
-            TaskEvent(
-                event_type=EventType.TASK_ENQUEUED,
-                task_id=task_id,
-                task_name=task.__class__.__name__,
-                queue=target_queue,
-                worker_id="dispatcher",
+        if not EventRegistry._disabled:
+            EventRegistry.emit_nowait(
+                TaskEvent(
+                    event_type=EventType.TASK_ENQUEUED,
+                    task_id=task_id,
+                    task_name=task.__class__.__name__,
+                    queue=target_queue,
+                    worker_id="dispatcher",
+                )
             )
-        )
-
-        logger.info(
-            f"Dispatching task {task_id}: {task.__class__.__name__} "
-            f"to queue '{target_queue}' using {driver_type}"
-            + (f" with {delay_seconds}s delay" if delay_seconds > 0 else "")
+        logger.debug(
+            "Enqueued task %s (%s) to %r via %s with delay=%ss",
+            task_id,
+            task.__class__.__name__,
+            target_queue,
+            driver_type,
+            delay_seconds,
         )
 
         return task_id
 
 
-# Global dispatcher management
-_dispatchers: dict[str, tuple[Dispatcher, BaseDriver]] = {}
+# An outside-loop lookup caches the dispatcher until it is first used.
+_dispatchers: dict[tuple[asyncio.AbstractEventLoop | None, str | int], Dispatcher] = {}
 
 
 def get_dispatcher(driver: str | BaseDriver | None = None) -> Dispatcher:
-    """Get dispatcher singleton for the specified driver.
+    """Get the dispatcher for a driver and the current event loop."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
 
-    Lazy initialization: creates dispatcher on first access.
-
-    Args:
-        driver: Optional driver specification (None = use default from config)
-
-    Returns:
-        Dispatcher instance
-    """
-    global _dispatchers
-
-    # Determine cache key
     if driver is None:
-        driver_key = "default"
+        key = "default"
     elif isinstance(driver, str):
-        driver_key = driver
+        key = driver
     else:
-        driver_key = f"instance_{id(driver)}"
-
-    # Return cached if exists
-    if driver_key in _dispatchers:
-        return _dispatchers[driver_key][0]
+        key = id(driver)
+    cache_key = (loop, key)
+    if dispatcher := _dispatchers.get(cache_key):
+        return dispatcher
 
     config = Config.get()
-
-    # Create driver
-    if isinstance(driver, str):
-        driver_instance = DriverFactory.create(driver, config)
-    elif driver is None:
-        driver_instance = DriverFactory.create(config.driver, config)
+    if driver is None or isinstance(driver, str):
+        driver_instance = DriverFactory.create(config.driver if driver is None else driver, config)
     else:
+        if loop is not None and any(
+            owner is not None and owner is not loop and dispatcher.driver is driver
+            for (owner, _), dispatcher in _dispatchers.copy().items()
+        ):
+            raise RuntimeError("This driver is in use on another event loop")
         driver_instance = driver
 
-    # Ensure global event emitters are configured
-    EventRegistry.init()
+    if not _dispatchers and EventRegistry._config is not config:
+        EventRegistry.init()
 
-    # Create dispatcher (uses global emission)
     dispatcher = Dispatcher(driver_instance)
-    _dispatchers[driver_key] = (dispatcher, driver_instance)
+    dispatcher._owns_driver = True
+    if loop is None:
+        _dispatchers[cache_key] = dispatcher
+    else:
+        dispatcher._attach(loop, key)
 
-    logger.debug(f"Created dispatcher for driver: {driver_key}")
-
+    logger.debug("Created dispatcher for driver %s", key)
     return dispatcher
 
 
-async def cleanup():
-    """Cleanup all dispatchers and drivers."""
-    global _dispatchers
+def _dispatcher_owns_driver(driver: BaseDriver) -> bool:
+    loop = asyncio.get_running_loop()
+    return any(
+        dispatcher._owner_loop is loop
+        and (
+            (dispatcher._owns_driver and dispatcher.driver is driver)
+            or any(override is driver for override in dispatcher._driver_cache.values())
+        )
+        for dispatcher in _dispatchers.copy().values()
+    )
 
-    if not _dispatchers:
-        logger.debug("No dispatchers to cleanup")
-        return
 
-    logger.info(f"Cleaning up {len(_dispatchers)} dispatcher(s)")
+async def cleanup() -> None:
+    """Release the current event loop's dispatchers and flush its events."""
+    from .worker import Worker
 
-    for driver_key, (_dispatcher, driver) in _dispatchers.items():
+    loop = asyncio.get_running_loop()
+    dispatchers: dict[int, Dispatcher] = {}
+    drivers: dict[int, BaseDriver] = {}
+    for key, dispatcher in _dispatchers.copy().items():
+        if dispatcher._owner_loop is not loop:
+            continue
+        del _dispatchers[key]
+        dispatchers[id(dispatcher)] = dispatcher
+        if dispatcher._owns_driver:
+            drivers[id(dispatcher.driver)] = dispatcher.driver
+        drivers.update((id(override), override) for override in dispatcher._driver_cache.values())
+
+    to_close = [driver for driver in drivers.values() if not Worker._uses_driver(driver)]
+
+    async def disconnect(driver: BaseDriver) -> None:
         try:
-            # Close global event emitters
-            await asyncio.wait_for(EventRegistry.close_all(), timeout=5.0)
-            # Disconnect driver
-            await asyncio.wait_for(driver.disconnect(), timeout=5.0)
-            logger.debug(f"Successfully cleaned up dispatcher: {driver_key}")
-        except Exception as e:
-            logger.exception(f"Error disconnecting driver {driver_key}: {e}")
+            async with asyncio.timeout(5):
+                await driver.disconnect()
+        except Exception:
+            logger.exception("Error disconnecting %s", type(driver).__name__)
 
-    _dispatchers.clear()
-    logger.info("Dispatcher cleanup complete")
+    try:
+        await EventRegistry.close_all()
+    finally:
+        try:
+            await asyncio.gather(*(disconnect(driver) for driver in to_close))
+        finally:
+            for dispatcher in dispatchers.values():
+                dispatcher._driver_cache.clear()
+                dispatcher._owner_loop = None

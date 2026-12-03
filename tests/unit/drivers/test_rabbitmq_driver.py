@@ -377,7 +377,7 @@ class TestRabbitMQDriverDequeue:
             mock_channel.declare_exchange = AsyncMock(return_value=mock_exchange)
             mock_channel.declare_queue = AsyncMock(return_value=mock_queue)
             mock_queue.bind = AsyncMock()
-            mock_queue.declare = AsyncMock()  # Mock queue.declare() for refresh
+            mock_queue.declare.return_value.message_count = 0
             mock_queue.get = AsyncMock(return_value=None)
 
             # Act
@@ -842,13 +842,13 @@ class TestRabbitMQDriverProcessDelayedTasks:
     """Test RabbitMQDriver._process_delayed_tasks() method."""
 
     @mark.asyncio
-    async def test_process_delayed_tasks_is_noop(self) -> None:
-        """Test _process_delayed_tasks() is a no-op (handled by RabbitMQ)."""
-        # Arrange
+    async def test_empty_delayed_queue_does_not_fetch_messages(self) -> None:
         driver = RabbitMQDriver()
-
-        # Act & Assert - should not raise
-        await driver._process_delayed_tasks("default")
+        queue = AsyncMock()
+        queue.declare.return_value.message_count = 0
+        with patch.object(driver, "_ensure_delayed_queue", return_value=queue):
+            await driver._process_delayed_tasks("default")
+        queue.get.assert_not_awaited()
 
 
 @mark.unit
@@ -1101,6 +1101,7 @@ class TestRabbitMQDriverEdgeCases:
         mock_channel = AsyncMock()
         mock_exchange = AsyncMock()
         mock_delayed_queue = AsyncMock()
+        mock_delayed_queue.declare.return_value.message_count = 1
         mock_message = AsyncMock()
         # Create a ready task (timestamp in the past)
         import struct
@@ -1147,6 +1148,7 @@ class TestRabbitMQDriverEdgeCases:
         mock_channel = AsyncMock()
         mock_exchange = AsyncMock()
         mock_delayed_queue = AsyncMock()
+        mock_delayed_queue.declare.return_value.message_count = 1
         mock_message = AsyncMock()
         # Create a not-ready task (timestamp in the future)
         import struct
@@ -1156,6 +1158,7 @@ class TestRabbitMQDriverEdgeCases:
         ready_at_bytes = struct.pack("d", ready_at)
         mock_message.body = ready_at_bytes + b"task_data"
         mock_message.nack = AsyncMock()
+        mock_message.processed = False
 
         with patch(
             "asynctasq.drivers.rabbitmq_driver.aio_pika.connect_robust",
@@ -1190,6 +1193,7 @@ class TestRabbitMQDriverEdgeCases:
         mock_channel = AsyncMock()
         mock_exchange = AsyncMock()
         mock_delayed_queue = AsyncMock()
+        mock_delayed_queue.declare.return_value.message_count = 1
         mock_message = AsyncMock()
         # Create a malformed message (< 8 bytes)
         mock_message.body = b"short"  # Only 5 bytes, need 8 for timestamp
@@ -1229,6 +1233,7 @@ class TestRabbitMQDriverEdgeCases:
         mock_channel = AsyncMock()
         mock_exchange = AsyncMock()
         mock_delayed_queue = AsyncMock()
+        mock_delayed_queue.declare.return_value.message_count = 1
 
         with patch(
             "asynctasq.drivers.rabbitmq_driver.aio_pika.connect_robust",
@@ -1612,7 +1617,7 @@ class TestRabbitMQDriverPurgeQueue:
         mock_channel = AsyncMock()
         mock_exchange = AsyncMock()
         mock_queue = AsyncMock()
-        mock_queue.purge = AsyncMock()
+        delayed_queue = AsyncMock()
 
         with patch(
             "asynctasq.drivers.rabbitmq_driver.aio_pika.connect_robust",
@@ -1621,14 +1626,15 @@ class TestRabbitMQDriverPurgeQueue:
             mock_connection.channel = AsyncMock(return_value=mock_channel)
             mock_channel.set_qos = AsyncMock()
             mock_channel.declare_exchange = AsyncMock(return_value=mock_exchange)
-            mock_channel.declare_queue = AsyncMock(return_value=mock_queue)
+            mock_channel.declare_queue = AsyncMock(side_effect=[mock_queue, delayed_queue])
             mock_queue.bind = AsyncMock()
 
             # Act (driver not connected yet)
             await driver.purge_queue("default")
 
             # Assert
-            mock_queue.purge.assert_called_once()
+            mock_queue.purge.assert_awaited_once()
+            delayed_queue.purge.assert_awaited_once()
             assert driver.connection is not None
             assert driver.channel is not None
 

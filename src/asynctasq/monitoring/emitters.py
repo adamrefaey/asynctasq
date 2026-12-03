@@ -1,6 +1,7 @@
 """Event emitter implementations for task queue monitoring."""
 
 from abc import ABC, abstractmethod
+import asyncio
 from dataclasses import asdict
 import logging
 from typing import TYPE_CHECKING
@@ -218,18 +219,24 @@ class RedisEventEmitter(EventEmitter):
         # Use events_redis_url if set, otherwise fall back to redis_url
         self.redis_url = redis_url or config.events.redis_url or config.redis.url
         self.channel = channel or config.events.channel
-        self._client: Redis | None = None
+        self._clients: dict[asyncio.AbstractEventLoop, Redis] = {}
 
-    async def _ensure_connected(self) -> None:
-        """Lazily initialize Redis connection on first use."""
-        if self._client is None:
+    def _get_client(self) -> "Redis":
+        """Lazily create a Redis client for the current event loop."""
+        loop = asyncio.get_running_loop()
+        client = self._clients.get(loop)
+        if client is None:
             from redis.asyncio import Redis
 
             from asynctasq.drivers.redis_driver import redis_tls_options
+            from asynctasq.utils.cleanup_hooks import register
 
-            self._client = Redis.from_url(
+            register(self.close, loop=loop)
+            client = Redis.from_url(
                 self.redis_url, decode_responses=False, **redis_tls_options(self.redis_url)
             )
+            self._clients[loop] = client
+        return client
 
     def _serialize_event(self, event: TaskEvent | WorkerEvent) -> bytes:
         """Serialize an event to msgpack bytes using msgspec.
@@ -254,18 +261,20 @@ class RedisEventEmitter(EventEmitter):
 
     async def emit(self, event: TaskEvent | WorkerEvent) -> None:
         """Publish an event to Redis Pub/Sub."""
-        await self._ensure_connected()
-        assert self._client is not None
-
+        client = self._get_client()
         try:
             message = self._serialize_event(event)
-            await self._client.publish(self.channel, message)
+            await client.publish(self.channel, message)
         except Exception as e:
             event_type = "task" if isinstance(event, TaskEvent) else "worker"
             logger.warning("Failed to publish %s event to Redis: %s", event_type, e)
 
     async def close(self) -> None:
-        """Close the Redis connection."""
-        if self._client:
-            await self._client.aclose()
-            self._client = None
+        """Close the current event loop's Redis connection."""
+        loop = asyncio.get_running_loop()
+        client = self._clients.pop(loop, None)
+        if client is not None:
+            from asynctasq.utils.cleanup_hooks import unregister
+
+            unregister(self.close, loop=loop)
+            await client.aclose()

@@ -13,8 +13,6 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from concurrent.futures import Executor
-
     from asynctasq.tasks.types.sync_process_task import SyncProcessTask
 
 
@@ -107,8 +105,10 @@ async def execute_in_process_sync(sync_callable: Callable[[], Any]) -> Any:
     - Subprocess startup overhead makes this slower for small tasks
     - Best for computationally expensive operations (>100ms)
     """
-    from asynctasq.tasks.infrastructure.process_pool_manager import get_default_manager
+    from asynctasq.tasks.infrastructure.process_pool_manager import (
+        get_default_manager,
+        run_in_process_pool,
+    )
 
-    pool: Executor = get_default_manager().get_sync_pool()
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(pool, sync_callable)
+    manager = get_default_manager()
+    return await run_in_process_pool(manager, manager.get_sync_pool(), sync_callable)

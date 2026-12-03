@@ -67,18 +67,20 @@ class TestDjangoOrmHook:
         assert result == 42
 
     @patch("asynctasq.serializers.hooks.orm.django.DJANGO_AVAILABLE", True)
-    @patch("asynctasq.serializers.hooks.orm.django", MagicMock())
     def test_can_encode_with_django_exception(self) -> None:
-        """Test can_encode handles Django exceptions gracefully."""
-        hook = DjangoOrmHook()
-        obj = MagicMock()
-        # Make isinstance raise an exception
-        with patch(
-            "builtins.isinstance",
-            side_effect=Exception("Test exception"),
-        ):
-            result = hook.can_encode(obj)
-            assert result is False
+        """Treat an error from Django's model check as unsupported."""
+
+        class ModelMeta(type):
+            def __instancecheck__(self, instance: object) -> bool:
+                raise RuntimeError("Django model check failed")
+
+        class Model(metaclass=ModelMeta):
+            pass
+
+        django = MagicMock()
+        django.db.models.Model = Model
+        with patch("asynctasq.serializers.hooks.orm.django.django", django):
+            assert DjangoOrmHook().can_encode(object()) is False
 
     @patch("asynctasq.serializers.hooks.orm.django.DJANGO_AVAILABLE", False)
     def test_can_encode_returns_false_when_django_not_available(self) -> None:

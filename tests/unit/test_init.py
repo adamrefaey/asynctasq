@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib.metadata
+from inspect import iscoroutinefunction
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -16,10 +17,10 @@ from asynctasq.monitoring.emitters import EventEmitter
 @pytest.fixture(autouse=True)
 def reset_cleanup_state():
     """Reset the global cleanup state before each test."""
-    asynctasq._cleanup_registered = False
+    asynctasq._cleanup_registered_loops.clear()
     yield
     # Reset after test as well
-    asynctasq._cleanup_registered = False
+    asynctasq._cleanup_registered_loops.clear()
 
 
 class TestVersion:
@@ -50,12 +51,12 @@ class TestCleanupHooks:
         """Test _register_cleanup_hooks when no running loop."""
         with patch("asyncio.get_running_loop", side_effect=RuntimeError()):
             # Reset the global state
-            asynctasq._cleanup_registered = False
+            asynctasq._cleanup_registered_loops.clear()
 
             asynctasq._register_cleanup_hooks()
 
             # Should not have registered anything
-            assert not asynctasq._cleanup_registered
+            assert not asynctasq._cleanup_registered_loops
 
     @patch("asynctasq.utils.cleanup_hooks.register")
     def test_register_cleanup_hooks_with_running_loop(self, mock_register):
@@ -68,12 +69,12 @@ class TestCleanupHooks:
             patch("asynctasq.core.dispatcher.cleanup"),
         ):
             # Reset the global state
-            asynctasq._cleanup_registered = False
+            asynctasq._cleanup_registered_loops.clear()
 
             asynctasq._register_cleanup_hooks()
 
             # Should have registered the cleanup hook
-            assert asynctasq._cleanup_registered
+            assert mock_loop in asynctasq._cleanup_registered_loops
             mock_register.assert_called_once()
 
             # Verify the cleanup function was registered
@@ -85,18 +86,18 @@ class TestCleanupHooks:
 
             # Test that the cleanup function works
             # This should be an async function that calls cleanup()
-            assert asyncio.iscoroutinefunction(cleanup_func)
+            assert iscoroutinefunction(cleanup_func)
 
-    def test_register_cleanup_hooks_already_registered(self):
-        """Test _register_cleanup_hooks when already registered."""
-        # Set registered to True
-        asynctasq._cleanup_registered = True
-
-        with patch("asyncio.get_running_loop") as mock_get_loop:
+    def test_register_cleanup_hooks_once_for_each_loop(self):
+        first, second = MagicMock(), MagicMock()
+        with (
+            patch("asyncio.get_running_loop", side_effect=[first, first, second]),
+            patch("asynctasq.utils.cleanup_hooks.register") as register,
+        ):
             asynctasq._register_cleanup_hooks()
-
-            # Should not try to get running loop
-            mock_get_loop.assert_not_called()
+            asynctasq._register_cleanup_hooks()
+            asynctasq._register_cleanup_hooks()
+        assert [call.kwargs["loop"] for call in register.call_args_list] == [first, second]
 
     @patch("asynctasq.utils.cleanup_hooks.register")
     def test_register_cleanup_hooks_registration_failure(self, mock_register):
@@ -106,13 +107,12 @@ class TestCleanupHooks:
 
         with patch("asyncio.get_running_loop", return_value=mock_loop):
             # Reset the global state
-            asynctasq._cleanup_registered = False
+            asynctasq._cleanup_registered_loops.clear()
 
             # Should not raise exception
             asynctasq._register_cleanup_hooks()
 
-            # Should still be marked as registered to avoid repeated attempts
-            assert asynctasq._cleanup_registered
+            assert mock_loop not in asynctasq._cleanup_registered_loops
 
     @pytest.mark.asyncio
     async def test_ensure_cleanup_registered_no_running_loop(self):
@@ -331,19 +331,16 @@ class TestCleanupRegistrationEdgeCases:
 
     @pytest.mark.asyncio
     async def test_ensure_cleanup_registered_already_registered(self):
-        """Test ensure_cleanup_registered when already registered."""
-        asynctasq._cleanup_registered = True
-
-        with patch("asyncio.get_running_loop") as mock_get_loop:
+        loop = asyncio.get_running_loop()
+        asynctasq._cleanup_registered_loops.add(loop)
+        with patch("asynctasq.utils.cleanup_hooks.register") as register:
             await asynctasq.ensure_cleanup_registered()
-
-            # Should not try to register again
-            mock_get_loop.assert_not_called()
+        register.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_ensure_cleanup_registered_registration_error(self):
         """Test ensure_cleanup_registered handles registration errors."""
-        asynctasq._cleanup_registered = False
+        asynctasq._cleanup_registered_loops.clear()
         mock_loop = MagicMock()
 
         with (
@@ -358,15 +355,14 @@ class TestCleanupRegistrationEdgeCases:
 
     def test_register_cleanup_hooks_exception_handling(self):
         """Test _register_cleanup_hooks handles unexpected exceptions."""
-        asynctasq._cleanup_registered = False
+        asynctasq._cleanup_registered_loops.clear()
 
         with patch(
             "asyncio.get_running_loop",
             side_effect=Exception("Unexpected error"),
         ):
-            # Should not raise, should mark as registered
             asynctasq._register_cleanup_hooks()
-            assert asynctasq._cleanup_registered
+            assert not asynctasq._cleanup_registered_loops
 
 
 class TestInitIntegration:
@@ -376,7 +372,7 @@ class TestInitIntegration:
     def test_init_initializes_config_and_events(self, mock_register_hooks):
         """Test init properly initializes config and event system."""
         # Reset state
-        asynctasq._cleanup_registered = False
+        asynctasq._cleanup_registered_loops.clear()
 
         # Call init
         init(config_overrides={"driver": "redis"})
@@ -387,7 +383,7 @@ class TestInitIntegration:
     @patch("asynctasq._register_cleanup_hooks")
     def test_init_can_be_called_multiple_times(self, mock_register_hooks):
         """Test init can be called multiple times safely."""
-        asynctasq._cleanup_registered = False
+        asynctasq._cleanup_registered_loops.clear()
 
         # Call multiple times
         init()

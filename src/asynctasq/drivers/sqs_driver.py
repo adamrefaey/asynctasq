@@ -1,3 +1,4 @@
+import asyncio
 from base64 import b64decode, b64encode
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ class SQSDriver(BaseDriver):
     Message Encoding:
     - Task data Base64-encoded (SQS requires UTF-8 text)
     - Queue URLs cached for performance
-    - Auto-creates queues with best-practice settings (long polling, 14-day retention)
+    - Uses existing queues provisioned by the application
 
     Delay Support:
     - Native SQS DelaySeconds (max 900s/15min)
@@ -49,6 +50,7 @@ class SQSDriver(BaseDriver):
     """
 
     max_delay_seconds: ClassVar[int | None] = 900
+    preferred_poll_seconds: ClassVar[int] = 1
 
     region_name: str = "us-east-1"
     aws_access_key_id: str | None = field(default=None, repr=False)
@@ -57,6 +59,9 @@ class SQSDriver(BaseDriver):
     queue_url_prefix: str | None = field(default=None, repr=False)
     session: Session | None = field(default=None, init=False, repr=False)
     client: SQSClient | None = field(default=None, init=False, repr=False)
+    _connection_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
+    )
     _exit_stack: AsyncExitStack | None = field(default=None, init=False, repr=False)
     _queue_urls: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _receipt_handles: DeliveryReceipts[str] = field(
@@ -73,65 +78,50 @@ class SQSDriver(BaseDriver):
             ClientError: If credentials invalid or insufficient permissions
         """
 
-        if self.client is not None:
-            return
+        async with self._connection_lock:
+            if self.client is not None:
+                return
 
-        for url in (self.endpoint_url, self.queue_url_prefix):
-            if url is None:
-                continue
-            try:
-                parsed = urlsplit(url)
-                if parsed.username is not None or parsed.query or parsed.fragment:
-                    raise ValueError
-                if parsed.hostname and (
-                    parsed.scheme == "https"
-                    or (
-                        parsed.scheme == "http"
-                        and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-                    )
-                ):
+            for url in (self.endpoint_url, self.queue_url_prefix):
+                if url is None:
                     continue
-            except ValueError:
-                pass
-            raise ValueError("SQS endpoints require HTTPS or an HTTP loopback address")
+                try:
+                    parsed = urlsplit(url)
+                    if parsed.username is not None or parsed.query or parsed.fragment:
+                        raise ValueError
+                    if parsed.hostname and (
+                        parsed.scheme == "https"
+                        or (
+                            parsed.scheme == "http"
+                            and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+                        )
+                    ):
+                        continue
+                except ValueError:
+                    pass
+                raise ValueError("SQS endpoints require HTTPS or an HTTP loopback address")
 
-        self.session = Session(
-            aws_access_key_id=self.aws_access_key_id,
-            aws_secret_access_key=self.aws_secret_access_key,
-            region_name=self.region_name,
-        )
-
-        # Use AsyncExitStack to properly manage client context manager lifecycle
-        # This is the recommended pattern per aioboto3 docs for long-lived clients
-        self._exit_stack = AsyncExitStack()
-
-        client_kwargs = {}
-        if self.endpoint_url:
-            client_kwargs["endpoint_url"] = self.endpoint_url
-
-        # aioboto3's client is an async context manager but types from
-        # types-aiobotocore may not perfectly match; cast to Any so Pyright
-        # accepts the enter_async_context usage here.
-        session = self.session
-        assert session is not None, "Session must be initialized"
-        client_cm = cast(Any, session.client("sqs", **client_kwargs))
-        client = await self._exit_stack.enter_async_context(client_cm)
-        self.client = client
+            session = Session(
+                aws_access_key_id=self.aws_access_key_id,
+                aws_secret_access_key=self.aws_secret_access_key,
+                region_name=self.region_name,
+            )
+            stack = AsyncExitStack()
+            client_cm = cast(Any, session.client("sqs", endpoint_url=self.endpoint_url))
+            self.client = await stack.enter_async_context(client_cm)
+            self.session = session
+            self._exit_stack = stack
 
     async def disconnect(self) -> None:
-        """Close connection and cleanup resources.
-
-        Clears queue URL cache and receipt handle cache.
-        Idempotent - safe to call multiple times.
-        """
-        if self._exit_stack is not None:
-            await self._exit_stack.aclose()
-            self._exit_stack = None
-
-        self.client = None
-        self.session = None
-        self._queue_urls.clear()
-        self._receipt_handles.clear()
+        """Close the client and clear its cached queue URLs and receipt handles."""
+        async with self._connection_lock:
+            stack, self._exit_stack = self._exit_stack, None
+            self.client = None
+            self.session = None
+            self._queue_urls.clear()
+            self._receipt_handles.clear()
+            if stack is not None:
+                await stack.aclose()
 
     async def enqueue(
         self,
@@ -144,10 +134,10 @@ class SQSDriver(BaseDriver):
     ) -> None:
         """Add task to queue with optional delay.
 
-        Base64-encodes task_data before sending. Auto-creates queue if needed.
+        Base64-encodes task_data before sending it to the configured queue.
 
         Args:
-            queue_name: Queue name (auto-created if not exists)
+            queue_name: Name of an existing queue
             task_data: Serialized task data (will be Base64-encoded)
             delay_seconds: Delay in seconds (0-900 max, SQS limit)
             current_attempt: Current attempt number (ignored by SQS driver)
@@ -219,7 +209,7 @@ class SQSDriver(BaseDriver):
             QueueUrl=queue_url,
             MaxNumberOfMessages=1,
             WaitTimeSeconds=min(poll_seconds, 20),
-            MessageAttributeNames=["All"],
+            MessageAttributeNames=["visibility_timeout"],
         )
 
         messages = response.get("Messages", [])

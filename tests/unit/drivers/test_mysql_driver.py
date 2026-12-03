@@ -24,7 +24,7 @@ class TestMySQLDriverErrorHandling:
     """Test MySQLDriver error handling and rollback scenarios."""
 
     @mark.asyncio
-    async def test_enqueue_rollback_on_exception(self) -> None:
+    async def test_single_statement_enqueue_propagates_insert_error(self) -> None:
         """Test that enqueue() rolls back transaction on exception."""
         # Arrange
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
@@ -52,7 +52,7 @@ class TestMySQLDriverErrorHandling:
             await driver.enqueue("test_queue", b"task_data", delay_seconds=0)
 
         # Assert - rollback was called
-        mock_conn.rollback.assert_called_once()
+        mock_conn.rollback.assert_not_awaited()
         mock_conn.commit.assert_not_called()
 
     @mark.asyncio
@@ -118,8 +118,8 @@ class TestMySQLDriverErrorHandling:
         mock_conn.rollback.assert_called_once()
 
     @mark.asyncio
-    async def test_ack_rollback_on_exception(self) -> None:
-        """Test that ack() rolls back transaction on exception."""
+    async def test_ack_can_be_retried_after_a_statement_error(self) -> None:
+        """Keep the receipt after a failed acknowledgment for callers that retry."""
         # Arrange
         driver = MySQLDriver(dsn="mysql://user:pass@localhost:3306/dbname")
         driver._receipt_handles.add("test_queue", b"receipt_handle", (123, _LOCKED_UNTIL))
@@ -147,9 +147,15 @@ class TestMySQLDriverErrorHandling:
         with raises(Exception, match="Database error"):
             await driver.ack("test_queue", b"receipt_handle")
 
-        # Assert - rollback was called
-        mock_conn.rollback.assert_called_once()
-        mock_conn.commit.assert_not_called()
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") == (123, _LOCKED_UNTIL)
+        mock_cursor.execute.side_effect = None
+        await driver.ack("test_queue", b"receipt_handle")
+
+        assert mock_cursor.execute.await_count == 2
+        mock_conn.begin.assert_not_awaited()
+        mock_conn.rollback.assert_not_awaited()
+        mock_conn.commit.assert_not_awaited()
+        assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
     async def test_nack_rollback_on_exception(self) -> None:
@@ -234,6 +240,7 @@ class TestMySQLDriverConnection:
             db="dbname",
             minsize=10,
             maxsize=10,
+            autocommit=True,
         )
         assert driver.pool is mock_pool
 
@@ -340,7 +347,8 @@ class TestMySQLDriverEnqueueDequeue:
             3,  # max_attempts
             3600,  # visibility_timeout (default)
         )  # queue_name, payload, delay, current_attempt, max_attempts
-        mock_conn.commit.assert_called_once()
+        mock_conn.commit.assert_not_awaited()
+        mock_conn.begin.assert_not_awaited()
 
     @mark.asyncio
     async def test_enqueue_delayed_task(self) -> None:
@@ -521,7 +529,8 @@ class TestMySQLDriverEnqueueDequeue:
         args = mock_cursor.execute.call_args[0]
         assert "DELETE FROM task_queue" in args[0]
         assert args[1] == (123, _LOCKED_UNTIL)
-        mock_conn.commit.assert_called_once()
+        mock_conn.begin.assert_not_awaited()
+        mock_conn.commit.assert_not_awaited()
         assert driver._receipt_handles.get("test_queue", b"receipt_handle") is None
 
     @mark.asyncio
@@ -749,10 +758,7 @@ class TestMySQLDriverStatsAndManagement:
         mock_cursor_context.__aexit__ = AsyncMock(return_value=None)
         mock_conn.cursor = MagicMock(return_value=mock_cursor_context)
 
-        # Setup fetchone return values for sequence of calls
-        # get_queue_stats: depth, processing, failed
-        # get_global_stats: pending, processing, failed, total
-        mock_cursor.fetchone.side_effect = [(5,), (2,), (1,), (10,), (3,), (1,), (20,)]
+        mock_cursor.fetchone.side_effect = [(5, 2, 1), (10, 3, 1, 20)]
 
         driver.pool = mock_pool
 

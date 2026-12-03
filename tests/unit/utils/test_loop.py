@@ -83,6 +83,13 @@ class TestCleanupAsyncTasq:
 class TestRunFunction:
     """Test run function."""
 
+    def test_run_preserves_application_import_error(self) -> None:
+        async def task() -> None:
+            raise ImportError("application import failed")
+
+        with pytest.raises(ImportError, match="application import failed"):
+            run(task())
+
     def test_run_successful_with_uvloop(self):
         """Test successful run with uvloop available."""
 

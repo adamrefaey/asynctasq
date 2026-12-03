@@ -150,15 +150,18 @@ class FunctionTask(BaseTask):
         if not _is_async_callable(self.func):
             raise TypeError(f"Expected async function, got {type(self.func).__name__}")
 
-        from asynctasq.tasks.infrastructure.process_pool_manager import get_default_manager
+        from asynctasq.tasks.infrastructure.process_pool_manager import (
+            get_default_manager,
+            run_in_process_pool,
+        )
 
-        pool = get_default_manager().get_async_pool()
-        loop = asyncio.get_running_loop()
+        manager = get_default_manager()
+        pool = manager.get_async_pool()
 
         call = self._registered_process_call() or functools.partial(
             _run_async_in_subprocess, self.func, self.args, self.kwargs
         )
-        return await loop.run_in_executor(pool, call)
+        return await run_in_process_pool(manager, pool, call)
 
     async def _execute_sync(self) -> Any:
         """Execute sync function via thread pool or process pool."""
@@ -166,9 +169,7 @@ class FunctionTask(BaseTask):
         partial_func = functools.partial(self.func, *self.args, **self.kwargs)
 
         if self._use_process:
-            return await self._execute_sync_process(
-                self._registered_process_call() or partial_func, loop
-            )
+            return await self._execute_sync_process(self._registered_process_call() or partial_func)
         return await self._execute_sync_thread(partial_func, loop)
 
     def _registered_process_call(self) -> Callable[[], Any] | None:
@@ -188,14 +189,16 @@ class FunctionTask(BaseTask):
         """Execute sync function via ThreadPoolExecutor (I/O-bound path)."""
         return await loop.run_in_executor(None, func)
 
-    async def _execute_sync_process(
-        self, func: Callable[[], Any], loop: asyncio.AbstractEventLoop
-    ) -> Any:
+    async def _execute_sync_process(self, func: Callable[[], Any]) -> Any:
         """Execute sync function via ProcessPoolExecutor (CPU-bound path)."""
-        from asynctasq.tasks.infrastructure.process_pool_manager import get_default_manager
+        from asynctasq.tasks.infrastructure.process_pool_manager import (
+            get_default_manager,
+            run_in_process_pool,
+        )
 
-        pool = get_default_manager().get_sync_pool()
-        return await loop.run_in_executor(pool, func)
+        manager = get_default_manager()
+        pool = manager.get_sync_pool()
+        return await run_in_process_pool(manager, pool, func)
 
 
 class TaskFunctionWrapper:

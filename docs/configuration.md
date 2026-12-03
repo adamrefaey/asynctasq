@@ -382,7 +382,7 @@ Configuration group: `rabbitmq` (type: `RabbitMQConfig`)
 | ---------------- | ---: | ----------------------- | ------------------------------------ |
 | `url`            |  str | RabbitMQ connection URL | `amqp://guest:guest@localhost:5672/` |
 | `exchange_name`  |  str | RabbitMQ exchange name  | `asynctasq`                          |
-| `prefetch_count` |  int | Consumer prefetch count | `1`                                  |
+| `prefetch_count` |  int | AMQP prefetch for broker-pushed deliveries | `1`              |
 | `delayed_task_interval` | float | Interval for background delayed task processing | `1.0` |
 
 **Example:**
@@ -463,9 +463,9 @@ Per-task configuration always takes precedence over global defaults. The followi
 
 #### Visibility Timeout Warning
 
-PostgreSQL, MySQL, and SQS use `visibility_timeout` to hold a claimed task for one hour by default. Set it longer than the expected execution time with a buffer. Once the lease expires, another worker can receive the task while the first is still running. Set `visibility_timeout=7200` in the task configuration for a two-hour lease.
+Redis, PostgreSQL, MySQL, and SQS use `visibility_timeout` to hold a claimed task for one hour by default. Set it longer than the expected execution time with a buffer. Once the lease expires, another worker can receive the task while the first is still running. Set `visibility_timeout=7200` in the task configuration for a two-hour lease.
 
-RabbitMQ and Redis use the [recovery behavior described in Running Workers](running-workers.md#error-handling--reliability).
+RabbitMQ uses the [recovery behavior described in Running Workers](running-workers.md#error-handling--reliability).
 
 See [Task Definitions - Task Configuration](task-definitions.md#task-configuration) for complete TaskConfig documentation including all configuration options and examples.
 
@@ -513,6 +513,8 @@ init({
 })
 ```
 
+Automatic recycling defaults to 100 tasks per child. CPython 3.12, 3.13 before 3.13.15, and 3.14 before 3.14.7 disable recycling limits greater than one to avoid a standard-library deadlock. The worker logs this at pool creation, and process pool stats report `recycling_enabled`. [CPython issue 115634](https://github.com/python/cpython/issues/115634)
+
 #### Warm Event Loops for AsyncProcessTask
 
 AsyncProcessTask requires an event loop in each worker process. AsyncTasQ provides two initialization modes:
@@ -533,7 +535,7 @@ async def init_worker():
         async_max_tasks_per_child=100  # Recycle after 100 tasks
     )
     await manager.initialize()
-    # Event loops are now pre-initialized in all worker processes
+    # Each child initializes its event loop when first started
 
 # In your worker startup code
 import asyncio

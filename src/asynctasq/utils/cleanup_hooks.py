@@ -1,17 +1,4 @@
-"""Asyncio event loop cleanup hooks - atexit for asyncio.
-
-This module provides functionality to register cleanup callbacks that run when
-an asyncio event loop closes, similar to how atexit works for process termination.
-
-Inspired by asyncio-atexit (https://github.com/minrk/asyncio-atexit) but
-tailored specifically for AsyncTasQ's cleanup needs.
-
-Best Practices Applied (2025):
-- Uses asyncio.get_running_loop() instead of deprecated get_event_loop()
-- Proper async/sync callback handling with graceful degradation
-- WeakKeyDictionary prevents memory leaks from loop references
-- Comprehensive error handling prevents callback failures from cascading
-"""
+"""Run registered asyncio cleanup callbacks when an event loop closes."""
 
 from __future__ import annotations
 
@@ -20,12 +7,14 @@ from collections.abc import Callable
 import inspect
 import logging
 from typing import Any
-from weakref import WeakKeyDictionary
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 logger = logging.getLogger(__name__)
 
 # Registry of cleanup callbacks per event loop
-_registry: WeakKeyDictionary[asyncio.AbstractEventLoop, _RegistryEntry] = WeakKeyDictionary()
+_registry: WeakKeyDictionary[asyncio.AbstractEventLoop, ReferenceType[_RegistryEntry]] = (
+    WeakKeyDictionary()
+)
 
 
 class _RegistryEntry:
@@ -52,24 +41,22 @@ class _RegistryEntry:
         if self._patched:
             return
 
-        # Store the original close method
-        self._original_close = self.loop.close
+        original_close = self._original_close = self.loop.close
 
-        # Create a new close method that runs cleanup first
-        def close_with_cleanup():
-            """Close the loop after running cleanup callbacks."""
+        def close_with_cleanup() -> None:
+            if self.loop.is_running():
+                original_close()
+                return
             try:
-                # Run cleanup callbacks synchronously
                 self._run_cleanup_sync()
-            except Exception as e:
-                logger.exception(f"Error during asyncio cleanup: {e}")
             finally:
-                # Call the original close method
-                if self._original_close:
-                    self._original_close()
+                _registry.pop(self.loop, None)
+                self.callbacks.clear()
+                self.loop.close = original_close
+                self._patched = False
+                original_close()
 
-        # Replace the loop's close method
-        self.loop.close = close_with_cleanup  # type: ignore
+        self.loop.close = close_with_cleanup
         self._patched = True
 
     def _run_cleanup_sync(self) -> None:
@@ -129,7 +116,7 @@ def register(callback: Callable[[], Any], *, loop: asyncio.AbstractEventLoop | N
 
     Args:
         callback: A callable (sync or async) to execute during loop cleanup.
-                 Async callbacks will be awaited if the loop is still running.
+                 Async callbacks run before the loop closes.
         loop: The event loop to attach to. If None, uses the running loop
               (preferred) or falls back to get_event_loop() for compatibility.
 
@@ -155,10 +142,8 @@ def register(callback: Callable[[], Any], *, loop: asyncio.AbstractEventLoop | N
             # Try to get the running loop first (modern best practice)
             loop = asyncio.get_running_loop()
         except RuntimeError:
-            # No running loop - fall back to get_event_loop() for compatibility
-            # Note: get_event_loop() is deprecated but still needed for some cases
             try:
-                loop = asyncio.get_event_loop_policy().get_event_loop()
+                loop = asyncio.get_event_loop()
             except RuntimeError:
                 # No event loop available at all
                 logger.warning(
@@ -169,12 +154,11 @@ def register(callback: Callable[[], Any], *, loop: asyncio.AbstractEventLoop | N
                 return
 
     # Get or create the registry entry for this loop
-    entry = _registry.get(loop)
+    entry = _get_registry_entry(loop)
     if entry is None:
         entry = _RegistryEntry(loop)
-        _registry[loop] = entry
-        # Patch the loop's close method to run cleanup
         entry.patch_loop_close()
+        _registry[loop] = ref(entry)
 
     # Add the callback to the registry
     entry.add_callback(callback)
@@ -204,7 +188,7 @@ def unregister(
             except RuntimeError:
                 return
 
-    entry = _registry.get(loop)
+    entry = _get_registry_entry(loop)
     if entry is not None:
         entry.remove_callback(callback)
         callback_name = getattr(callback, "__name__", str(callback))
@@ -218,4 +202,5 @@ def _get_registry_entry(loop: asyncio.AbstractEventLoop | None = None) -> _Regis
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return None
-    return _registry.get(loop)
+    entry = _registry.get(loop)
+    return entry() if entry is not None else None

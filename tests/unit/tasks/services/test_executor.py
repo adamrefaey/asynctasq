@@ -274,6 +274,16 @@ class TestTaskExecutor:
         assert result_value_error is False  # Custom logic rejects
         assert result_runtime_error is True  # Custom logic allows
 
+    def test_failing_retry_policy_is_treated_as_terminal(self) -> None:
+        class FailingPolicyTask(AsyncTask):
+            async def execute(self) -> None:
+                pass
+
+            def should_retry(self, exception: Exception) -> bool:
+                raise RuntimeError("retry policy failed")
+
+        assert not TaskExecutor().should_retry(FailingPolicyTask(), ValueError("task failed"))
+
     @mark.asyncio
     async def test_handle_failed_calls_task_failed_hook(self) -> None:
         # Arrange
