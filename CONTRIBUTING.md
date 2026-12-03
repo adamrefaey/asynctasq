@@ -56,17 +56,17 @@ uv run pytest -k "test_dispatch"
 
 ### Integration Tests with Docker
 
-Integration tests require Docker services (Redis, PostgreSQL, MySQL, LocalStack for SQS):
+Integration tests use Docker services for Redis, PostgreSQL, MySQL, RabbitMQ, and Moto for SQS.
 
 ```bash
 # Start Docker services
-docker-compose -f tests/infrastructure/docker-compose.yml up -d
+docker compose -f tests/infrastructure/docker-compose.yml up --wait
 
 # Run integration tests
-uv run pytest -m integration
+uv run --locked --all-extras python -m pytest tests/integration
 
 # Stop Docker services
-docker-compose -f tests/infrastructure/docker-compose.yml down
+docker compose -f tests/infrastructure/docker-compose.yml down
 ```
 
 **Available Services:**
@@ -74,7 +74,8 @@ docker-compose -f tests/infrastructure/docker-compose.yml down
 - Redis: `localhost:6379`
 - PostgreSQL: `localhost:5432` (user: `test`, password: `test`, db: `test_db`)
 - MySQL: `localhost:3306` (user: `test`, password: `test`, db: `test_db`)
-- LocalStack (SQS): `localhost:4566`
+- RabbitMQ on `localhost:5672`
+- Moto (SQS) on `localhost:4566`
 
 ### Release checks
 

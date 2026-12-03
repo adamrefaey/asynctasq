@@ -9,7 +9,10 @@ from weakref import WeakSet
 try:
     __version__ = importlib.metadata.version("asynctasq")
 except importlib.metadata.PackageNotFoundError:
-    __version__ = "0.0.0"
+    try:
+        __version__ = importlib.metadata.version("asynctasq-test")
+    except importlib.metadata.PackageNotFoundError:
+        __version__ = "0.0.0"
 
 # Configuration
 from asynctasq.config import (
