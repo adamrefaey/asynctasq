@@ -1,0 +1,121 @@
+name: Release checks
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      distributions:
+        description: Production distributions built by the publishing workflow
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    name: ${{ matrix.runner }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, windows-2025, windows-11-arm]
+        python: ["3.12", "3.15"]
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            fast-loop: uvloop
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            fast-loop: uvloop
+          - runner: macos-26
+            arch: aarch64
+            fast-loop: uvloop
+          - runner: windows-2025
+            arch: x86_64
+            fast-loop: winloop
+          - runner: windows-11-arm
+            arch: aarch64
+            fast-loop: winloop
+    env:
+      FAST_LOOP: ${{ matrix.fast-loop }}
+      UV_MANAGED_PYTHON: "1"
+      UV_PYTHON: ${{ matrix.python }}
+      UV_PYTHON_ARCH: ${{ matrix.arch }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.12"
+          enable-cache: false
+
+      - name: Install locked test dependencies
+        run: |
+          args=()
+          if [[ "$RUNNER_OS:$RUNNER_ARCH" == "Windows:ARM64" ]]; then
+            # The Django/PostgreSQL integration suite runs on Linux.
+            args+=(--no-install-package psycopg2-binary)
+          fi
+          uv sync --locked --all-extras --group release "${args[@]}"
+
+      - name: Check formatting, lint, and types
+        run: |
+          uv run --no-sync ruff format --check .
+          uv run --no-sync ruff check .
+          uv run --no-sync python -m pyright
+
+      - name: Audit locked dependencies
+        if: matrix.runner == 'ubuntu-24.04' && matrix.python == '3.15'
+        run: uv audit --locked
+
+      - name: Download the production distributions
+        if: inputs.distributions != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.distributions }}
+          path: dist/
+
+      - name: Build distributions for manual validation
+        if: inputs.distributions == ''
+        run: uv build --offline --no-sources --out-dir dist
+
+      - name: Verify the installed wheel with both loop options
+        run: |
+          uv run --no-sync python -m twine check --strict dist/*
+          wheels=(dist/asynctasq-*.whl)
+          test "${#wheels[@]}" -eq 1
+          test -f "${wheels[0]}"
+          uv run --no-project --isolated --no-build --with "${wheels[0]}" \
+            python -I tests/infrastructure/verify_release_install.py asyncio "$UV_PYTHON_ARCH"
+          uv run --no-project --isolated --no-build --with "${wheels[0]}[fast-loop]" \
+            python -I tests/infrastructure/verify_release_install.py "$FAST_LOOP" "$UV_PYTHON_ARCH"
+
+      - name: Start integration services
+        if: runner.os == 'Linux'
+        run: docker compose -f tests/infrastructure/docker-compose.yml up --wait --wait-timeout 150
+
+      - name: Run tests on the installed accelerator
+        run: |
+          uv run --no-sync python -I tests/infrastructure/verify_release_install.py "$FAST_LOOP" "$UV_PYTHON_ARCH"
+          suite=tests/unit
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            suite=tests
+          fi
+          uv run --no-sync python -m pytest "$suite" -o addopts='' -q
+
+      - name: Show integration service logs on failure
+        if: failure() && runner.os == 'Linux'
+        run: docker compose -f tests/infrastructure/docker-compose.yml logs --tail 100
+
+      - name: Stop integration services
+        if: always() && runner.os == 'Linux'
+        run: docker compose -f tests/infrastructure/docker-compose.yml down --volumes

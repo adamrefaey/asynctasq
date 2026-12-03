@@ -38,6 +38,9 @@ uv add "asynctasq[fastapi]"    # FastAPI integration
 # With monitoring support (real-time events)
 uv add "asynctasq[monitor]"    # Redis Pub/Sub for events
 
+# With Redis and the platform's event loop accelerator
+uv add "asynctasq[redis,fast-loop]"
+
 # Complete installation with all features
 uv add "asynctasq[all]"
 ```
@@ -66,9 +69,14 @@ pip install "asynctasq[fastapi]"
 # With monitoring support
 pip install "asynctasq[monitor]"
 
+# With Redis and the platform's event loop accelerator
+pip install "asynctasq[redis,fast-loop]"
+
 # Complete installation
 pip install "asynctasq[all]"
 ```
+
+The `fast-loop` extra installs uvloop on Linux and macOS or Winloop on Windows on supported CPython builds. The `all` extra includes it. With a base or driver-only install, AsyncTasQ uses standard asyncio unless you have installed the accelerator separately. [Event loop integration](event-loop-integration.md#pattern-2-using-asynctasqs-runner)
 
 **Next Steps:**
 

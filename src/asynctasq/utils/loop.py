@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from importlib import import_module
 import logging
+import sys
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+def _accelerated_loop_factory() -> Callable[[], asyncio.AbstractEventLoop] | None:
+    name = "winloop" if sys.platform == "win32" else "uvloop"
+    try:
+        return import_module(name).new_event_loop
+    except ModuleNotFoundError as error:
+        if error.name != name:
+            raise
+        return None
 
 
 async def _cleanup_asynctasq():
@@ -40,11 +53,11 @@ async def _cleanup_asynctasq():
 
 
 def run(coro: Any):
-    """Run coroutine using a new event loop with uvloop optimization.
+    """Run a coroutine with the installed accelerator or standard asyncio.
 
-    Creates a new event loop (uvloop if available, asyncio otherwise) and runs
-    the coroutine to completion. This follows asyncio.run() semantics with
-    automatic uvloop support and proper cleanup sequence.
+    Creates an event loop with Winloop on Windows or uvloop on other
+    platforms when the module is installed. AsyncTasQ resources are
+    released on that loop before it closes.
 
     Args:
         coro: The coroutine to run
@@ -73,20 +86,11 @@ def run(coro: Any):
             "Use 'await' directly instead. For automatic cleanup in running loops, "
             "call asynctasq.init() to register cleanup hooks."
         )
-    try:
-        import uvloop
-    except ImportError:
-        logger.debug("Using asyncio.Runner (uvloop not available)")
-        runner = asyncio.Runner()
-    else:
-        logger.debug("Using asyncio.Runner with uvloop")
-        runner = asyncio.Runner(loop_factory=uvloop.new_event_loop)
-
-    with runner as active_runner:
+    with asyncio.Runner(loop_factory=_accelerated_loop_factory()) as runner:
         try:
-            return active_runner.run(coro)
+            return runner.run(coro)
         finally:
             try:
-                active_runner.run(_cleanup_asynctasq())
+                runner.run(_cleanup_asynctasq())
             except Exception as error:
                 logger.debug("AsyncTasQ cleanup completed with warnings: %s", error)

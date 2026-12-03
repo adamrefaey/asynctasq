@@ -8,7 +8,7 @@
   - [How It Works](#how-it-works)
   - [Usage Patterns](#usage-patterns)
     - [Pattern 1: Standard Scripts with asyncio.run()](#pattern-1-standard-scripts-with-asynciorun)
-    - [Pattern 2: Using AsyncTasQ's Runner (with uvloop support)](#pattern-2-using-asynctasqs-runner-with-uvloop-support)
+    - [Pattern 2: Using AsyncTasQ's Runner](#pattern-2-using-asynctasqs-runner)
     - [Pattern 3: FastAPI Integration (Recommended)](#pattern-3-fastapi-integration-recommended)
     - [Pattern 4: uvloop Direct Usage](#pattern-4-uvloop-direct-usage)
     - [Pattern 5: Jupyter Notebooks](#pattern-5-jupyter-notebooks)
@@ -39,7 +39,7 @@ AsyncTasQ is designed to work seamlessly with any async event loop implementatio
 AsyncTasQ uses an intelligent cleanup hook system that automatically detects your event loop context and registers appropriate cleanup handlers. This means you can use AsyncTasQ with:
 
 - **Standard asyncio** - `asyncio.run()`
-- **uvloop** - High-performance event loop implementation
+- **uvloop and Winloop** - Optional native event loop accelerators
 - **FastAPI** - Web frameworks with managed event loops
 - **Jupyter Notebooks** - Interactive async environments
 - **Custom event loops** - Any asyncio-compatible implementation
@@ -92,9 +92,9 @@ if __name__ == "__main__":
     # Cleanup happens automatically when the event loop closes
 ```
 
-### Pattern 2: Using AsyncTasQ's Runner (with uvloop support)
+### Pattern 2: Using AsyncTasQ's Runner
 
-For optimal performance, use AsyncTasQ's built-in runner that automatically uses uvloop when available:
+Use `asynctasq.run()` to manage the event loop and clean up AsyncTasQ resources on exit. Install `asynctasq[fast-loop]` to enable uvloop on Linux and macOS or Winloop on Windows. The runner and CLI use standard asyncio when the platform's accelerator is absent.
 
 ```python
 from asynctasq import init, run, task
@@ -115,17 +115,10 @@ async def main():
     await send_email("user@example.com", "Hello!").dispatch()
 
 if __name__ == "__main__":
-    # AsyncTasQ's runner - uses uvloop if available, falls back to asyncio
     run(main())
 ```
 
-**Benefits of `run()`:**
-- Automatically uses uvloop when available for ~2x performance boost
-- Gracefully falls back to asyncio if uvloop is not available
-- Handles proper cleanup of AsyncTasQ resources
-- Mimics `asyncio.run()` semantics
-
-**Note:** uvloop (>=0.19.0) is included as a core dependency of AsyncTasQ, so it's available by default. The `run()` function is exported directly from `asynctasq` (not `asynctasq.utils.loop.run`), though both import paths work.
+When embedding a worker, await `Worker.start()` on the loop configured by the host application.
 
 ### Pattern 3: FastAPI Integration (Recommended)
 
@@ -338,7 +331,7 @@ except RuntimeError:
 1. **Call `init()` early** - Before dispatching any tasks
 2. **Use `await` in running loops** - Don't call `run()` from within FastAPI, Jupyter, etc.
 3. **Let AsyncTasQ handle cleanup** - Trust the automatic cleanup hooks
-4. **Choose the right pattern** - Use `asyncio.run()` for simplicity, `run()` for uvloop performance
+4. **Choose the right pattern** - Use `run()` when AsyncTasQ manages the script's event loop
 5. **Use AsyncTasQIntegration for FastAPI** - Leverage the modern `lifespan` pattern for proper lifecycle management
 
 ### ❌ Don'ts
@@ -428,7 +421,7 @@ AsyncTasQ's event loop integration works with:
 
 - **Python 3.12+** - Uses modern asyncio APIs (minimum version requirement)
 - **asyncio** - Standard library event loop
-- **uvloop 0.22+** - High-performance event loop (via `asyncio.Runner` with loop factory)
+- **uvloop 0.23+ or Winloop 0.8.4+** - Optional accelerators via `asyncio.Runner`
 - **Any asyncio-compatible loop** - Follows standard event loop protocol
 
 **Note:** AsyncTasQ uses `asyncio.Runner` (introduced in Python 3.11) for proper cleanup sequencing and modern event loop management. Python 3.12+ is required as the minimum version per the package's requirements.

@@ -68,6 +68,7 @@ _fallback_lock = threading.Lock()
 # Default max_tasks_per_child to prevent memory leaks (Python 3.11+ feature)
 # Research shows 100-1000 is optimal for most workloads to balance overhead vs memory safety
 DEFAULT_MAX_TASKS_PER_CHILD: Final = 100
+_WINDOWS_MAX_WORKERS: Final = 61
 
 
 def _recycle_limit(requested: int) -> int | None:
@@ -86,7 +87,6 @@ def _get_safe_mp_context() -> multiprocessing.context.BaseContext:
     - Cross-platform compatible (works on Windows, macOS, Linux)
     - Safer than 'fork' (avoids inheriting locks/state from parent)
     - Required for CUDA/GPU workloads
-    - Default in Python 3.14+ on all platforms
 
     Note:
         While 'spawn' is slower than 'fork' due to fresh interpreter startup,
@@ -381,8 +381,9 @@ class ProcessPoolManager:
         return pool
 
     def _get_cpu_count(self) -> int:
-        """Get CPU count with fallback."""
-        return getattr(os, "process_cpu_count", os.cpu_count)() or 4
+        """Size the default pool to available CPUs within platform limits."""
+        count = getattr(os, "process_cpu_count", os.cpu_count)() or 4
+        return min(count, _WINDOWS_MAX_WORKERS) if sys.platform == "win32" else count
 
     async def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
         """Detach both pools before joining them outside the event loop."""

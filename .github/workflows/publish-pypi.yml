@@ -25,9 +25,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          version: "0.13.10"
+          version: "0.13.12"
           enable-cache: false
 
       - name: Verify release tag
@@ -44,14 +44,8 @@ jobs:
               raise SystemExit("Release tag must match the project version")
           PY
 
-      - name: Install locked test and release tools
-        run: uv sync --locked --all-extras --group dev --group release
-
-      - name: Verify release commit
-        run: |
-          set -euo pipefail
-          uv audit --locked
-          .venv/bin/python -m pytest tests/unit -o addopts='' -q
+      - name: Install locked release tools
+        run: uv sync --locked --no-default-groups --group release
 
       - name: Build distributions
         run: |
@@ -82,9 +76,17 @@ jobs:
           path: dist-test/
           if-no-files-found: error
 
+  validate:
+    needs: build
+    permissions:
+      contents: read
+    uses: $/.github/workflows/release-checks.yml
+    with:
+      distributions: dist
+
   publish-test:
     name: Publish to TestPyPI
-    needs: build
+    needs: validate
     runs-on: ubuntu-latest
     environment: testpypi
     permissions:
