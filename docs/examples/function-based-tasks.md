@@ -15,7 +15,7 @@ Place task definitions in an importable module shared by producers and workers. 
 
 For conceptual information about task types and execution modes, see [Task Definitions - Task Types and Execution Modes](../task-definitions.md#task-types-and-execution-modes).
 
-**Note:** Examples use `from asynctasq import run` - AsyncTasQ's event loop runner that provides uvloop support with automatic fallback to asyncio.
+The examples use `asynctasq.run()`, which supports standard asyncio and the optional `fast-loop` accelerator.
 
 ## Table of Contents
 

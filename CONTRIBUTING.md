@@ -76,6 +76,12 @@ docker-compose -f tests/infrastructure/docker-compose.yml down
 - MySQL: `localhost:3306` (user: `test`, password: `test`, db: `test_db`)
 - LocalStack (SQS): `localhost:4566`
 
+### Release checks
+
+Run **Release checks** from the repository's Actions tab to validate a branch or tag. Release tag pushes run the same checks against the distributions prepared for publishing. Both package indexes wait for the matrix to pass.
+
+The matrix covers Linux x64 and arm64, macOS arm64, and Windows x64 and arm64 on Python 3.12 and 3.15. Each runner checks the base wheel, the accelerated wheel install, and the unit suite on the platform's accelerator. The Linux jobs also run the queue and ORM integration tests with Docker services.
+
 ### Code Quality
 
 We use `ruff` for linting and formatting, and `pyright` for type checking:

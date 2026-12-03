@@ -502,6 +502,8 @@ Configuration group: `process_pool` (type: `ProcessPoolConfig`)
 | `size`                | int \| None | Number of worker processes (None = auto-detect CPU count)      | `None`  |
 | `max_tasks_per_child` | int \| None | Recycle worker processes after N tasks (recommended: 100–1000) | `None`  |
 
+On Windows, automatic sizing caps each process pool at 61 workers. Explicit pool sizes on Windows must be between 1 and 61. [Python process pool limits](https://docs.python.org/3/library/concurrent.futures.html#concurrent.futures.ProcessPoolExecutor)
+
 ```python
 from asynctasq import init, ProcessPoolConfig
 

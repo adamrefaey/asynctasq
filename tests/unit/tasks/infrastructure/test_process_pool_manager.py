@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures.process import BrokenProcessPool
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -217,13 +218,21 @@ class TestProcessPoolManagerValidation:
         with pytest.raises(ValueError):
             test_manager.get_sync_pool()  # Error occurs here
 
-    def test_initialize_with_max_allowed_value_succeeds(self, manager: ProcessPoolManager) -> None:
-        """Test that max_workers=1000 (large value) succeeds."""
-        test_manager = ProcessPoolManager(sync_max_workers=1000)
-        test_manager.get_sync_pool()  # Trigger initialization
-        assert test_manager.is_initialized()
-        stats = test_manager.get_stats()
-        assert stats["sync"]["pool_size"] == 1000
+    @pytest.mark.asyncio
+    async def test_initialize_with_large_supported_pool_size(self) -> None:
+        size = 61 if sys.platform == "win32" else 1000
+        async with ProcessPoolManager(sync_max_workers=size) as manager:
+            assert manager.get_stats()["sync"]["pool_size"] == size
+
+    def test_automatic_pool_sizes_respect_the_windows_limit(
+        self, manager: ProcessPoolManager
+    ) -> None:
+        with (
+            patch("asynctasq.tasks.infrastructure.process_pool_manager.sys.platform", "win32"),
+            patch("os.cpu_count", return_value=128),
+            patch("os.process_cpu_count", return_value=128, create=True),
+        ):
+            assert {pool["pool_size"] for pool in manager.get_stats().values()} == {61}
 
     def test_initialize_with_valid_value_succeeds(self, manager: ProcessPoolManager) -> None:
         """Test that valid max_workers succeeds."""

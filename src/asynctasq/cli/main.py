@@ -33,7 +33,6 @@ def run_command(args: argparse.Namespace) -> None:
         raise ValueError(f"Unknown command: {args.command}")
     from asynctasq.utils.loop import run
 
-    # Use optimized event loop runner (uvloop if available, asyncio otherwise)
     run(handler(args, config))
 
 
