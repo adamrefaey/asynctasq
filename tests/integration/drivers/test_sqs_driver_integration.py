@@ -4,11 +4,11 @@ import asyncio
 from collections.abc import AsyncGenerator
 import json
 import time
-from typing import Any, cast
 
-import aioboto3
+from aiobotocore.session import get_session
 from pytest import fixture, main, mark, raises
 import pytest_asyncio
+from types_aiobotocore_sqs import SQSClient
 
 from asynctasq.drivers.sqs_driver import SQSDriver
 
@@ -35,24 +35,15 @@ def aws_region() -> str:
 
 
 @pytest_asyncio.fixture
-async def sqs_client(sqs_endpoint: str, aws_region: str) -> AsyncGenerator:
-    """
-    Create an aioboto3 SQS client for the emulator.
-
-    Note: The emulator doesn't require real AWS credentials.
-    """
-    session = aioboto3.Session()
-    client_cm = cast(
-        Any,
-        session.client(
-            "sqs",
-            endpoint_url=sqs_endpoint,
-            region_name=aws_region,
-            aws_access_key_id="test",
-            aws_secret_access_key="test",
-        ),
-    )
-    async with client_cm as client:
+async def sqs_client(sqs_endpoint: str, aws_region: str) -> AsyncGenerator[SQSClient, None]:
+    """Create an SQS client for the emulator using test credentials."""
+    async with get_session().create_client(
+        "sqs",
+        endpoint_url=sqs_endpoint,
+        region_name=aws_region,
+        aws_access_key_id="test",
+        aws_secret_access_key="test",
+    ) as client:
         yield client
 
 
@@ -673,24 +664,12 @@ class TestSQSDriverEdgeCases:
         await operation_method(TEST_QUEUE_NAME, fake_receipt)
 
     @mark.asyncio
-    async def test_many_queues(self, sqs_driver: SQSDriver, aws_region: str) -> None:
+    async def test_many_queues(self, sqs_driver: SQSDriver, sqs_client: SQSClient) -> None:
         """Driver should handle many queues efficiently."""
         num_queues = 20
         payload = json.dumps({"task": "data"}).encode("utf-8")
-        session = aioboto3.Session()
-        client_cm = cast(
-            Any,
-            session.client(
-                "sqs",
-                endpoint_url=SQS_ENDPOINT,
-                region_name=aws_region,
-                aws_access_key_id="test",
-                aws_secret_access_key="test",
-            ),
-        )
-        async with client_cm as client:
-            for i in range(num_queues):
-                await client.create_queue(QueueName=f"queue-{i}")
+        for i in range(num_queues):
+            await sqs_client.create_queue(QueueName=f"queue-{i}")
         for i in range(num_queues):
             await sqs_driver.enqueue(f"queue-{i}", payload)
         for i in range(num_queues):
@@ -699,7 +678,7 @@ class TestSQSDriverEdgeCases:
 
     @mark.asyncio
     async def test_queue_name_with_special_characters(
-        self, sqs_driver: SQSDriver, aws_region: str
+        self, sqs_driver: SQSDriver, sqs_client: SQSClient
     ) -> None:
         """Queue names with special characters should work."""
         queue_names = [
@@ -707,20 +686,8 @@ class TestSQSDriverEdgeCases:
             "queue_with_underscores",
         ]  # SQS does not allow colons in queue names
         payload = json.dumps({"task": "data"}).encode("utf-8")
-        session = aioboto3.Session()
-        client_cm = cast(
-            Any,
-            session.client(
-                "sqs",
-                endpoint_url=SQS_ENDPOINT,
-                region_name=aws_region,
-                aws_access_key_id="test",
-                aws_secret_access_key="test",
-            ),
-        )
-        async with client_cm as client:
-            for queue_name in queue_names:
-                await client.create_queue(QueueName=queue_name)
+        for queue_name in queue_names:
+            await sqs_client.create_queue(QueueName=queue_name)
         for queue_name in queue_names:
             await sqs_driver.enqueue(queue_name, payload)
             result = await sqs_driver.dequeue(queue_name)

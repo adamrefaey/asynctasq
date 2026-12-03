@@ -11,10 +11,15 @@ Key Features:
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+import logging
 from typing import Any
 
 from .base import BaseOrmHook
 from .lazy_proxy import LazyOrmProxy
+
+logger = logging.getLogger(__name__)
 
 # =============================================================================
 # Tortoise Availability Detection
@@ -27,6 +32,25 @@ try:
 except ImportError:
     TORTOISE_AVAILABLE = False
     TortoiseModel = None  # type: ignore[assignment, misc]
+
+
+@asynccontextmanager
+async def tortoise_worker_context(config: dict[str, Any]) -> AsyncIterator[None]:
+    """Share one ORM context with the worker's tasks and close it after they drain."""
+    from tortoise import Tortoise
+    from tortoise.context import TortoiseContext
+
+    if Tortoise.is_inited():
+        yield
+        return
+
+    async with TortoiseContext() as context:
+        await context.init(**config)
+        try:
+            await context.generate_schemas(safe=True)
+        except Exception:
+            logger.exception("Tortoise schema creation failed at worker startup")
+        yield
 
 
 # =============================================================================
@@ -94,7 +118,7 @@ class TortoiseOrmHook(BaseOrmHook):
 
         from tortoise import Tortoise
 
-        if not Tortoise._inited:
+        if not Tortoise.is_inited():
             # Return lazy proxy - model will be fetched before task runs
             return LazyOrmProxy(
                 model_class=model_class,
@@ -124,22 +148,12 @@ class TortoiseOrmHook(BaseOrmHook):
         """
         from tortoise import Tortoise
 
-        if not Tortoise._inited:
+        if not Tortoise.is_inited():
             model_name = getattr(model_class, "__name__", str(model_class))
             raise RuntimeError(
                 f"Tortoise ORM is not initialized. Cannot fetch {model_name} instance.\n\n"
-                f"To use Tortoise models in tasks, initialize Tortoise in your task function:\n\n"
-                f"@task\n"
-                f"async def my_task(product: Product):\n"
-                f"    from tortoise import Tortoise\n"
-                f"    if not Tortoise._inited:\n"
-                f"        await Tortoise.init(\n"
-                f"            db_url='postgres://user:pass@localhost/db',\n"
-                f"            modules={{'models': ['__main__', 'myapp.models']}}\n"
-                f"        )\n"
-                f"    # Now you can use the product parameter\n"
-                f"    product.price = new_price\n"
-                f"    await product.save()\n"
+                "Pass tortoise_config to asynctasq.init() or initialize Tortoise in "
+                "the context that starts the worker."
             )
 
         try:
@@ -150,7 +164,7 @@ class TortoiseOrmHook(BaseOrmHook):
             if "default_connection" in error_msg and "cannot be None" in error_msg:
                 raise RuntimeError(
                     f"Tortoise ORM initialization error while fetching {model_class.__name__}.\n"
-                    f"Tortoise._inited is True, but connection is not available.\n"
+                    f"The ORM context has no usable connection.\n"
                     f"This may indicate a configuration issue.\n\n"
                     f"Original error: {error_msg}"
                 ) from e

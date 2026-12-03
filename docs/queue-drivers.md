@@ -777,4 +777,4 @@ GROUP BY queue_name;
 - **[Running Workers](running-workers.md)** - Worker deployment patterns, CLI options, and production configurations
 - **[Best Practices](best-practices.md)** - Queue organization, performance tuning, and production deployment strategies
 
-This documentation covers all aspects of AsyncTasQ queue drivers. All examples are tested and production-ready. For driver-specific issues, refer to the underlying library documentation (redis-py, asyncpg, asyncmy, aioboto3, aio-pika).
+For driver-specific issues, refer to the underlying library documentation (redis-py, asyncpg, asyncmy, aiobotocore, aio-pika).

@@ -343,7 +343,7 @@ class TestLazyOrmProxyConfig:
                 "asynctasq.serializers.hooks.orm.lazy_proxy.Tortoise", create=True
             ) as mock_tortoise,
         ):
-            mock_tortoise._inited = False
+            mock_tortoise.is_inited.return_value = False
 
             resolved = await proxy._resolve()
 
@@ -413,7 +413,7 @@ class TestLazyOrmProxyConfig:
                 "asynctasq.serializers.hooks.orm.lazy_proxy.Tortoise", create=True
             ) as mock_tortoise,
         ):
-            mock_tortoise._inited = False
+            mock_tortoise.is_inited.return_value = False
             # Make await Tortoise.init() raise error
             mock_tortoise.init = AsyncMock(side_effect=RuntimeError("Init failed"))
 

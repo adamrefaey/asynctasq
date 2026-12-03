@@ -156,65 +156,6 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13", "3.14", "3.15"]
 
-    services:
-      sqs:
-        image: ghcr.io/getmoto/motoserver:5.2.4@sha256:120b1589c6df7e35d2092935f6ff724486bb2c4189d0e36ce795baba1400ffd2
-        ports:
-          - "127.0.0.1:4566:5000"
-        env:
-          MOTO_ACCOUNT_ID: "000000000000"
-      redis:
-        image: redis:8.12-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - "127.0.0.1:6379:6379"
-
-      postgres:
-        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
-        env:
-          POSTGRES_USER: test
-          POSTGRES_PASSWORD: test
-          POSTGRES_DB: test_db
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - "127.0.0.1:5432:5432"
-
-      mysql:
-        image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
-        env:
-          MYSQL_ROOT_PASSWORD: test
-          MYSQL_USER: test
-          MYSQL_PASSWORD: test
-          MYSQL_DATABASE: test_db
-        options: >-
-          --health-cmd "mysqladmin ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - "127.0.0.1:3306:3306"
-
-      rabbitmq:
-        image: rabbitmq:4.4-management-alpine@sha256:e65f02835cd4c3d2160e5b983e2212be11432b1b4b59602f466e07cec5431e94
-        env:
-          RABBITMQ_DEFAULT_USER: test
-          RABBITMQ_DEFAULT_PASS: test
-        options: >-
-          --health-cmd "rabbitmq-diagnostics -q ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - "127.0.0.1:5672:5672"
-
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -236,103 +177,26 @@ jobs:
       - name: Install dependencies (integration)
         run: uv sync --locked --all-extras --group dev
 
-      - name: Add project .venv to PATH
-        run: |
-          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+      - name: Start integration services
+        run: docker compose -f tests/infrastructure/docker-compose.yml up --wait --wait-timeout 150
 
-      - name: Verify test tools are available
-        run: |
-          if ! command -v pytest >/dev/null 2>&1; then
-            echo "pytest not found in PATH; listing .venv/bin:";
-            ls -la .venv/bin || true;
-            python -m pip show pytest || true;
-            exit 1;
-          fi
-          pytest --version
-
-      - name: Wait for services (robust)
-        run: |
-          set -euo pipefail
-          wait_port() {
-            local host=$1 port=$2
-            for _ in {1..120}; do
-              if (echo > "/dev/tcp/${host}/${port}") >/dev/null 2>&1; then
-                return 0
-              fi
-              sleep 1
-            done
-            return 1
-          }
-
-            echo "Waiting for postgres (localhost:5432)..."
-            if ! wait_port 127.0.0.1 5432; then
-              echo "postgres not ready - gathering diagnostics"
-              echo "--- Docker containers ---"
-              docker ps -a --format 'table {{.ID}}	{{.Names}}	{{.Image}}	{{.Status}}'
-              echo "--- Listening ports ---"
-              ss -ltnp || netstat -ltnp || true
-              echo "--- Postgres logs (matching image name 'postgres') ---"
-              for cid in $(docker ps -a --filter ancestor=postgres --format '{{.Names}}'); do
-                echo "Logs for $cid:"; docker logs --tail 200 "$cid" || true
-              done
-              exit 1
-            fi
-
-            echo "Waiting for redis (localhost:6379)..."
-            wait_port 127.0.0.1 6379 || { echo "redis not ready"; exit 1; }
-
-            echo "Waiting for mysql (localhost:3306)..."
-            if ! wait_port 127.0.0.1 3306; then
-              echo "mysql not ready - gathering diagnostics"
-              echo "--- Docker containers ---"
-              docker ps -a --format 'table {{.ID}}	{{.Names}}	{{.Image}}	{{.Status}}'
-              echo "--- Listening ports ---"
-              ss -ltnp || netstat -ltnp || true
-              echo "--- MySQL logs (matching image name 'mysql') ---"
-              for cid in $(docker ps -a --filter ancestor=mysql --format '{{.Names}}'); do
-                echo "Logs for $cid:"; docker logs --tail 200 "$cid" || true
-              done
-              exit 1
-            fi
-
-            echo "Waiting for rabbitmq (localhost:5672)..."
-            wait_port 127.0.0.1 5672 || { echo "rabbitmq not ready"; exit 1; }
-
-            echo "Waiting for the SQS emulator (localhost:4566)..."
-            wait_port 127.0.0.1 4566 || { echo "SQS emulator not ready"; exit 1; }
-
-      - name: Initialize Postgres and MySQL schemas
-        run: |
-          set -euo pipefail
-          sudo apt-get update -y
-          sudo apt-get install -y postgresql-client default-mysql-client
-
-          echo "Initializing Postgres schemas..."
-          export PGPASSWORD=test
-          for f in tests/infrastructure/postgres-init/*.sql; do
-            echo "Applying $f to Postgres"
-            psql -h 127.0.0.1 -U test -d test_db -f "$f"
-          done
-
-          echo "Initializing MySQL schemas..."
-          export MYSQL_PWD=test
-          for f in tests/infrastructure/mysql-init/*.sql; do
-            echo "Applying $f to MySQL"
-            mysql -h 127.0.0.1 -u test test_db < "$f"
-          done
-
-      - name: Run integration tests (activate .venv)
+      - name: Run integration tests
         env:
           ASYNCTASQ_REDIS_URL: redis://127.0.0.1:6379
           ASYNCTASQ_POSTGRES_DSN: postgresql://test:test@127.0.0.1:5432/test_db
           ASYNCTASQ_MYSQL_DSN: mysql://test:test@127.0.0.1:3306/test_db
           ASYNCTASQ_RABBITMQ_URL: amqp://test:test@127.0.0.1:5672/
         run: |
-          set -euo pipefail
-          if [ -f .venv/bin/activate ]; then
-            . .venv/bin/activate
-          fi
-          pytest tests/integration -v --cov=src/asynctasq --cov-report=xml --cov-report=term-missing
+          uv run --no-sync python -m pytest tests/integration \
+            --cov=src/asynctasq --cov-report=xml --cov-report=term-missing
+
+      - name: Show integration service logs on failure
+        if: failure()
+        run: docker compose -f tests/infrastructure/docker-compose.yml logs --tail 100
+
+      - name: Stop integration services
+        if: always()
+        run: docker compose -f tests/infrastructure/docker-compose.yml down --volumes
 
       - name: Upload coverage artifact
         if: ${{ always() }}

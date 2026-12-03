@@ -71,7 +71,7 @@ class LazyOrmProxy:
                 try:
                     from tortoise import Tortoise
 
-                    if not Tortoise._inited:
+                    if not Tortoise.is_inited():
                         await Tortoise.init(**config.tortoise_orm)
                         # Generate schemas to ensure tables exist
                         await Tortoise.generate_schemas(safe=True)

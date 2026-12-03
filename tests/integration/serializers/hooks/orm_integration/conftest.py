@@ -12,7 +12,6 @@ Setup:
 
 from collections.abc import AsyncGenerator, Generator
 from datetime import datetime
-import sys
 
 import asyncpg
 import django
@@ -23,7 +22,7 @@ import pytest_asyncio
 from sqlalchemy import Column, DateTime, Integer, String, create_engine
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
-from tortoise import Tortoise
+from tortoise.context import TortoiseContext
 from tortoise.fields import CharField, IntField
 from tortoise.fields import DatetimeField as DateTimeField
 from tortoise.models import Model
@@ -224,14 +223,11 @@ def sync_session(sync_engine) -> Generator[Session, None, None]:
 
 
 @pytest_asyncio.fixture
-async def setup_tortoise():
+async def setup_tortoise() -> AsyncGenerator[None, None]:
     """Initialize Tortoise ORM."""
-    await Tortoise.init(
-        db_url="postgres://test:test@localhost:5432/test_db",
-        modules={"models": [sys.modules[__name__]]},
-    )
-    yield
-    await Tortoise.close_connections()
+    async with TortoiseContext() as context:
+        await context.init(db_url=POSTGRES_DSN, modules={"models": [__name__]})
+        yield
 
 
 # =============================================================================

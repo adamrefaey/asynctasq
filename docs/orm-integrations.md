@@ -319,15 +319,15 @@ pip install "asynctasq[tortoise]"
 
 **Requirements:**
 
-- tortoise-orm >= 0.21.0
-- asyncpg or aiomysql (depending on your database)
+- tortoise-orm >= 1.1.9
+- A database adapter such as asyncpg for PostgreSQL or asyncmy for MySQL
 
 **Key Features:**
 
 - ✅ **Native async** - Built on asyncio from the ground up
 - ✅ **Automatic serialization** - Models converted to lightweight references (PK only)
 - ✅ **Fresh data guarantee** - Models re-fetched from database in workers
-- ✅ **Two initialization modes** - Automatic via `init()` or manual in tasks
+- ✅ **Two initialization modes** - Worker-managed or application-managed
 - ✅ **Connection management** - Proper connection lifecycle handling
 - ✅ **Multiple database support** - PostgreSQL, MySQL, SQLite
 - ✅ **Multiprocessing-safe** - Works with forked worker processes
@@ -339,7 +339,7 @@ AsyncTasQ supports two ways to use Tortoise ORM models in tasks:
 
 **Option 1: Automatic Initialization (Recommended for Production)**
 
-Pass Tortoise configuration to `init()` - AsyncTasQ automatically initializes Tortoise when models are accessed in workers. This is the preferred approach for production deployments as it ensures consistent initialization across all workers.
+Pass `tortoise_config` to `init()`. The worker initializes a Tortoise context at startup, shares it with its tasks, and closes its connections after its tasks drain. Use importable module names as strings in the `modules` mapping.
 
 ```python
 from tortoise import fields
@@ -371,7 +371,7 @@ init(
     }
 )
 
-# Define task - Tortoise auto-initializes when user is accessed
+# The worker loads the referenced user before running the task
 @task(queue='users')
 async def send_welcome_email(user: User):
     # Tortoise model automatically serialized as reference on dispatch
@@ -400,57 +400,22 @@ async def main():
     await Tortoise.close_connections()
 ```
 
-**Option 2: Manual Initialization (Advanced)**
+**Option 2: Application-managed Initialization**
 
-Initialize Tortoise manually in your task function. This approach gives you more control over connection lifecycle and is useful for custom initialization logic or when you need different database configurations per task.
+When embedding a worker, initialize Tortoise in the context that starts it. The application manages the lifetime of that context.
 
 ```python
-from tortoise import Tortoise, fields
-from tortoise.models import Model
-from asynctasq import task
+from asynctasq import Worker
+from tortoise.context import TortoiseContext
 
-class User(Model):
-    id = fields.IntField(pk=True)
-    email = fields.CharField(max_length=255)
-    name = fields.CharField(max_length=100)
-    is_active = fields.BooleanField(default=True)
 
-    class Meta:
-        table = "users"
-
-@task(queue='users')
-async def send_welcome_email(user: User):
-    # Initialize Tortoise in task if needed (checks if already initialized)
-    if not Tortoise._inited:
-        await Tortoise.init(
-            db_url='postgres://user:pass@localhost/db',
-            modules={'models': ['app.models']},
-            # Optional: Production connection pool settings
-            connection_config={
-                'min_pool_size': 5,
-                'max_pool_size': 20,
-            }
+async def run_worker(driver):
+    async with TortoiseContext() as context:
+        await context.init(
+            db_url="postgres://user:pass@localhost/db",
+            modules={"models": ["app.models"]},
         )
-
-    # Access model data - automatically fetched if not already loaded
-    print(f"Sending welcome email to {user.email}")
-    print(f"User active: {user.is_active}")
-
-    # Update model after processing
-    user.is_active = True
-    await user.save()
-
-# Dispatch task
-async def main():
-    await Tortoise.init(
-        db_url='postgres://user:pass@localhost/db',
-        modules={'models': ['app.models']}
-    )
-
-    user = await User.get(id=1)
-    await send_welcome_email(user=user).dispatch()
-
-    await Tortoise.close_connections()
+        await Worker(queue_driver=driver).start(handle_signals=False)
 ```
 
 **Advanced Features:**
@@ -535,20 +500,14 @@ init(
         'redis': RedisConfig(url='redis://localhost:6379'),
     },
     tortoise_config={
-        'db_url': 'postgres://user:pass@localhost/db',
+        'db_url': 'postgres://user:pass@localhost/db?minsize=5&maxsize=20',
         'modules': {'models': ['app.models']},
-        # Production connection pool settings
         'use_tz': True,
         'timezone': 'UTC',
-        'minsize': 5,    # Minimum connections in pool
-        'maxsize': 20,   # Maximum connections in pool
     }
 )
 
-# Workers will automatically:
-# 1. Initialize Tortoise with these settings on first model access
-# 2. Reuse connections efficiently
-# 3. Handle connection cleanup on shutdown
+# The worker shares this connection pool with its tasks.
 ```
 
 **Supports:**
@@ -558,7 +517,7 @@ init(
 - ✅ Native Tortoise async methods (`get()`, `filter()`, `save()`, etc.)
 - ✅ **Automatic initialization** via `init(tortoise_config=...)` for seamless worker setup
 - ✅ **Lazy loading** - models fetched on-demand when accessed in workers
-- ✅ **Manual initialization** - initialize Tortoise in task functions if preferred
+- ✅ **Manual initialization** - initialize Tortoise before starting an embedded worker
 - ✅ **Multiple models** - pass multiple Tortoise models to a single task
 - ✅ **Parallel fetching** - multiple models fetched concurrently with `asyncio.gather()`
 - ✅ **Connection pooling** - efficient connection management with configurable pool sizes
@@ -586,7 +545,7 @@ init(
 | Connection pool exhausted    | `asyncpg.exceptions.TooManyConnections` | Increase `maxsize` in connection config                |
 | Stale connections            | Random query failures                  | Enable connection validation or reduce idle timeout    |
 | Model not found              | `DoesNotExist` exception              | Ensure model still exists (may have been deleted)      |
-| Multiple initialization      | Tortoise warnings                      | Check `Tortoise._inited` before calling `init()`       |
+| Multiple initialization      | Tortoise warnings                      | Initialize Tortoise in the context that starts the worker       |
 | Foreign key issues           | Related models not loaded              | Use `prefetch_related()` or pass related models separately |
 | Timezone inconsistencies     | Datetime comparison errors             | Set `use_tz=True` and `timezone='UTC'`                 |
 | Module import errors         | Models not found                       | Verify `modules` config includes all model modules     |
@@ -621,18 +580,15 @@ async def publish_article(article: Article):
 
 ```python
 import pytest
-from tortoise import Tortoise
-from tortoise.contrib.test import initializer, finalizer
+import pytest_asyncio
+from tortoise.context import tortoise_test_context
 
-@pytest.fixture(scope="session")
+
+@pytest_asyncio.fixture
 async def db():
-    # Initialize test database
-    await initializer(
-        modules={'models': ['app.models']},
-        db_url='sqlite://:memory:',
-    )
-    yield
-    await finalizer()
+    async with tortoise_test_context(["app.models"]):
+        yield
+
 
 @pytest.mark.asyncio
 async def test_task_with_tortoise_model(db):
@@ -644,7 +600,7 @@ async def test_task_with_tortoise_model(db):
 
     # Test task execution
     task = send_welcome_email(user=user)
-    await task.execute()  # Direct execution for testing
+    await task.run()
 
     # Verify results
     assert user.email == 'test@example.com'

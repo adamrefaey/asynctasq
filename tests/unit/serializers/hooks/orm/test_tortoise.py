@@ -101,10 +101,9 @@ class TestTortoiseOrmHook:
         model_class = MagicMock()
         model_class.get = AsyncMock(return_value=mock_model)
 
-        # Mock Tortoise._inited to True so we bypass the initialization check
         # Patch where it's imported (inside the function)
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = True
+            mock_tortoise.is_inited.return_value = True
             result = await hook._fetch_model(model_class, 42)
             assert result == mock_model
             model_class.get.assert_called_once_with(pk=42)
@@ -120,9 +119,8 @@ class TestTortoiseOrmHook:
         model_class = MagicMock()
         model_class.__name__ = "Product"
 
-        # Mock Tortoise._inited to False - should return lazy proxy
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = False
+            mock_tortoise.is_inited.return_value = False
             result = await hook._fetch_model(model_class, 42)
 
             # Should return a lazy proxy instead of raising
@@ -141,7 +139,7 @@ class TestTortoiseOrmHook:
 
         # Mock Tortoise as initialized
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = True
+            mock_tortoise.is_inited.return_value = True
             with raises(RuntimeError, match="Database error"):
                 await hook._fetch_model(model_class, 42)
 
@@ -154,9 +152,8 @@ class TestTortoiseOrmHook:
         model_class = MagicMock()
         model_class.__name__ = "Product"
 
-        # Mock Tortoise._inited to False
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = False
+            mock_tortoise.is_inited.return_value = False
             with raises(
                 RuntimeError,
                 match="Tortoise ORM is not initialized. Cannot fetch Product instance",
@@ -178,12 +175,12 @@ class TestTortoiseOrmHook:
 
         # First: Tortoise not initialized - should return lazy proxy
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = False
+            mock_tortoise.is_inited.return_value = False
             proxy = await hook._fetch_model(model_class, 42)
             assert isinstance(proxy, LazyOrmProxy)
 
             # Second: Initialize Tortoise and resolve the proxy
-            mock_tortoise._inited = True
+            mock_tortoise.is_inited.return_value = True
             resolved = await proxy.await_resolve()
             assert resolved == mock_model
             model_class.get.assert_called_once_with(pk=42)
@@ -202,7 +199,7 @@ class TestTortoiseOrmHook:
 
         # Mock Tortoise as initialized but with connection error
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = True
+            mock_tortoise.is_inited.return_value = True
             with raises(
                 RuntimeError,
                 match="Tortoise ORM initialization error while fetching Product",
@@ -223,7 +220,7 @@ class TestTortoiseOrmHook:
 
         # Mock Tortoise as initialized
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = True
+            mock_tortoise.is_inited.return_value = True
             with raises(ValueError, match="Some other error"):
                 await hook._fetch_model_immediate(model_class, 42)
 
@@ -267,7 +264,7 @@ class TestTortoiseOrmHook:
         model_class.get = AsyncMock(return_value=mock_model)
 
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = True
+            mock_tortoise.is_inited.return_value = True
             result = await hook._fetch_model(model_class, None)
             assert result == mock_model
             model_class.get.assert_called_once_with(pk=None)
@@ -301,7 +298,7 @@ class TestTortoiseHookWithLazyProxyAutoInit:
 
         # First: Get lazy proxy when Tortoise not initialized
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = False
+            mock_tortoise.is_inited.return_value = False
             proxy = await hook._fetch_model(model_class, 42)
             assert isinstance(proxy, LazyOrmProxy)
 
@@ -320,7 +317,7 @@ class TestTortoiseHookWithLazyProxyAutoInit:
                 mock_get_config.return_value = mock_config
 
                 # Now try to resolve - should auto-init
-                mock_tortoise._inited = True
+                mock_tortoise.is_inited.return_value = True
                 resolved = await proxy.await_resolve()
 
                 assert resolved == mock_model
@@ -339,7 +336,7 @@ class TestTortoiseHookWithLazyProxyAutoInit:
 
         # Get lazy proxy
         with patch("tortoise.Tortoise") as mock_tortoise:
-            mock_tortoise._inited = False
+            mock_tortoise.is_inited.return_value = False
             proxy = await hook._fetch_model(model_class, 42)
             assert isinstance(proxy, LazyOrmProxy)
 
@@ -348,7 +345,7 @@ class TestTortoiseHookWithLazyProxyAutoInit:
                 patch("asynctasq.config.Config.get", side_effect=RuntimeError("Config error")),
             ):
                 # Should not crash - just log warning and continue
-                mock_tortoise._inited = True
+                mock_tortoise.is_inited.return_value = True
                 model_class.get = AsyncMock(return_value=MagicMock())
 
                 # Should still work despite config error

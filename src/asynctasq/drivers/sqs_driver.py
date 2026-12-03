@@ -6,7 +6,7 @@ import re
 from typing import Any, ClassVar, cast
 from urllib.parse import urlsplit
 
-from aioboto3 import Session
+from aiobotocore.session import AioSession, get_session
 from types_aiobotocore_sqs import SQSClient
 from types_aiobotocore_sqs.literals import QueueAttributeFilterType
 
@@ -40,9 +40,9 @@ class SQSDriver(BaseDriver):
     - Handles cleaned up after ack/nack or on disconnect
 
     Session Management:
-    - Uses AsyncExitStack for proper aioboto3 client lifecycle
+    - Uses AsyncExitStack to manage the asynchronous client
     - DO NOT call __aenter__/__aexit__ directly
-    - Pattern: _exit_stack.enter_async_context(session.client('sqs'))
+    - Pattern: _exit_stack.enter_async_context(session.create_client('sqs'))
 
     Thread Safety:
     - Not thread-safe: Use separate driver instance per worker
@@ -57,7 +57,7 @@ class SQSDriver(BaseDriver):
     aws_secret_access_key: str | None = field(default=None, repr=False)
     endpoint_url: str | None = field(default=None, repr=False)
     queue_url_prefix: str | None = field(default=None, repr=False)
-    session: Session | None = field(default=None, init=False, repr=False)
+    session: AioSession | None = field(default=None, init=False, repr=False)
     client: SQSClient | None = field(default=None, init=False, repr=False)
     _connection_lock: asyncio.Lock = field(
         default_factory=asyncio.Lock, init=False, repr=False, compare=False
@@ -101,13 +101,15 @@ class SQSDriver(BaseDriver):
                     pass
                 raise ValueError("SQS endpoints require HTTPS or an HTTP loopback address")
 
-            session = Session(
+            session = get_session()
+            stack = AsyncExitStack()
+            client_cm = session.create_client(
+                "sqs",
+                region_name=self.region_name,
+                endpoint_url=self.endpoint_url,
                 aws_access_key_id=self.aws_access_key_id,
                 aws_secret_access_key=self.aws_secret_access_key,
-                region_name=self.region_name,
             )
-            stack = AsyncExitStack()
-            client_cm = cast(Any, session.client("sqs", endpoint_url=self.endpoint_url))
             self.client = await stack.enter_async_context(client_cm)
             self.session = session
             self._exit_stack = stack
