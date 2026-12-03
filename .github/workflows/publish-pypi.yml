@@ -62,6 +62,22 @@ jobs:
           uv build --offline --no-sources --out-dir dist-test
           .venv/bin/python -m twine check --strict dist/* dist-test/*
 
+      - name: Verify the installed TestPyPI wheel version
+        run: |
+          set -euo pipefail
+          wheels=(dist-test/asynctasq_test-*.whl)
+          test "${#wheels[@]}" -eq 1
+          uv pip uninstall --python .venv/bin/python asynctasq
+          uv pip install --offline --no-deps --python .venv/bin/python "${wheels[0]}"
+          .venv/bin/python -I - <<'PY'
+          from importlib.metadata import version
+
+          from asynctasq import __version__
+
+          if __version__ != version("asynctasq-test"):
+              raise SystemExit("TestPyPI wheel metadata and runtime versions differ")
+          PY
+
       - name: Upload production distributions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
