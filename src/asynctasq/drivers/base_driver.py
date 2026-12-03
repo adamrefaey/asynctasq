@@ -1,6 +1,8 @@
 from abc import ABC, abstractmethod
 from typing import Any, ClassVar
 
+from ._receipts import DeliveryReceipts
+
 
 class BaseDriver(ABC):
     """Protocol that all queue drivers must implement.
@@ -15,6 +17,18 @@ class BaseDriver(ABC):
     """
 
     max_delay_seconds: ClassVar[int | None] = None
+    preferred_poll_seconds: ClassVar[int] = 0
+
+    def _forget_receipt(self, queue_name: str, receipt_handle: bytes) -> bool:
+        """Release local tracking for a delivery its consumer has abandoned."""
+        receipts = getattr(self, "_receipt_handles", None)
+        return isinstance(receipts, DeliveryReceipts) and receipts.discard(
+            queue_name, receipt_handle
+        )
+
+    async def _abandon_receipt(self, queue_name: str, receipt_handle: bytes) -> None:
+        """Release an unsettled delivery so the backend can redeliver it."""
+        self._forget_receipt(queue_name, receipt_handle)
 
     @abstractmethod
     async def connect(self) -> None:
@@ -103,8 +117,7 @@ class BaseDriver(ABC):
             ValueError: If receipt_handle is invalid or expired
 
         Note:
-            After ack, the task is permanently removed from the queue.
-            Some drivers (Redis) may not require explicit ack.
+            After ack, the delivery is settled. Drivers can retain completed task history.
         """
         ...
 

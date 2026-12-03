@@ -1,26 +1,37 @@
 import asyncio
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import cache
+from hashlib import sha1
 from inspect import isawaitable
+from itertools import batched
 import logging
-from time import time
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
 from redis.asyncio import Redis
+from redis.asyncio.client import Pipeline
+from redis.exceptions import AuthenticationError, NoScriptError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from ._redis_leases import (
+    CLAIM,
+    DEFAULT_VISIBILITY_TIMEOUT,
+    ENTRY_PREFIX,
+    FINISH,
+    MAINTAIN,
+    REQUEUE,
+    SCHEDULE,
+    RedisReceipt,
+    encode_entry,
+    entry_body,
+)
 from .base_driver import BaseDriver
 
 logger = logging.getLogger(__name__)
 _DELAYED_BATCH_SIZE = 128
-_PROMOTE_DELAYED_TASKS = """
-local tasks = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
-if #tasks > 0 then
-    redis.call('LPUSH', KEYS[2], unpack(tasks))
-    redis.call('ZREM', KEYS[1], unpack(tasks))
-end
-return #tasks
-"""
 _REQUEUE_TASK = """
 if redis.call('LPOS', KEYS[1], ARGV[1]) then
     local push = ARGV[2] == 'RPUSH' and 'RPUSH' or 'LPUSH'
@@ -41,10 +52,18 @@ _QUEUE_SUFFIXES = (
     ":stats:completed",
     ":stats:failed",
     ":processing",
+    ":leased",
+    ":leases",
     ":delayed",
     ":completed",
     ":dead",
 )
+
+
+@cache
+def _script_digest(script: str) -> str:
+    # Redis uses SHA-1 as a script cache key.
+    return sha1(script.encode(), usedforsecurity=False).hexdigest()
 
 
 def _queue_key(queue_name: str) -> str:
@@ -92,23 +111,7 @@ async def maybe_await(result: Any) -> Any:
 
 @dataclass
 class RedisDriver(BaseDriver):
-    """Redis-based queue driver using Lists for immediate tasks and Sorted Sets for delayed tasks.
-
-    Architecture:
-        - Immediate tasks: Redis List at "queue:{name}" (LPUSH/LMOVE for FIFO)
-        - Processing tasks: Redis List at "queue:{name}:processing" (in-flight tracking)
-        - Delayed tasks: Sorted Set at "queue:{name}:delayed" (score = Unix timestamp)
-        - An atomic Redis script moves ready delayed tasks in bounded batches
-
-    Design Decisions:
-        - Reliable Queue Pattern: Uses LMOVE to atomically move tasks to processing list
-        - Processing list retains unacknowledged deliveries for manual recovery after a crash
-        - Sorted set scores make delayed tasks visible at their scheduled time
-        - RESP3 protocol: Better performance than RESP2 (requires Redis 6.0+)
-
-    Requirements:
-        - Python 3.11+, redis-py 7.0+, Redis server 6.2.0+ (for LMOVE command)
-    """
+    """Redis FIFO delivery with scheduled work and expiring processing leases."""
 
     url: str = field(default="redis://localhost:6379", repr=False)
     password: str | None = field(default=None, repr=False)
@@ -211,9 +214,21 @@ class RedisDriver(BaseDriver):
                 pass
             self._delayed_task_bg = None
 
+        self._delayed_queues.clear()
         if self.client is not None:
             await self.client.aclose()
             self.client = None
+
+    async def _run_script(self, script: str, num_keys: int, *parameters: str | bytes | int) -> Any:
+        if self.client is None:
+            await self.connect()
+            assert self.client is not None
+        try:
+            return await maybe_await(
+                self.client.evalsha(_script_digest(script), num_keys, *parameters)
+            )
+        except NoScriptError:
+            return await maybe_await(self.client.eval(script, num_keys, *parameters))
 
     async def enqueue(
         self,
@@ -221,106 +236,79 @@ class RedisDriver(BaseDriver):
         task_data: bytes,
         delay_seconds: int = 0,
         current_attempt: int = 0,
-        visibility_timeout: int = 3600,
+        visibility_timeout: int = DEFAULT_VISIBILITY_TIMEOUT,
         max_attempts: int = 3,
     ) -> None:
-        """Add task to queue.
-
-        Args:
-            queue_name: Name of the queue
-            task_data: Serialized task data
-            delay_seconds: Seconds to delay task visibility (0 = immediate)
-            current_attempt: Current attempt number (ignored by Redis driver)
-            visibility_timeout: Crash recovery timeout (ignored by Redis driver)
-            max_attempts: Maximum retry attempts (ignored by Redis driver, stored in task)
-
-        Implementation:
-            - Immediate: LPUSH to list for O(1) insertion
-            - Delayed: ZADD to sorted set with score = current_time + delay_seconds
-            - current_attempt and max_attempts are tracked in serialized task, not in Redis
-        """
-        if self.client is None:
-            await self.connect()
-            assert self.client is not None
-
+        """Enqueue an immediate job or schedule it using the Redis server clock."""
+        key = _queue_key(queue_name)
+        entry = encode_entry(task_data, max(0, delay_seconds), visibility_timeout)
         if delay_seconds > 0:
-            # Calculate absolute execution time (Unix timestamp)
-            # This is the "score" that Redis will use for sorting
-            process_at: float = time() + delay_seconds
-
-            # ZADD adds to sorted set - Redis automatically maintains sort order
-            # Mapping format: {member: score} where member=task_data, score=process_at
-            await maybe_await(
-                self.client.zadd(f"{_queue_key(queue_name)}:delayed", {task_data: process_at})
-            )
+            await self._run_script(SCHEDULE, 1, f"{key}:delayed", delay_seconds, entry)
         else:
-            # LPUSH adds to left of list - workers RPOP from right (FIFO)
-            await maybe_await(self.client.lpush(_queue_key(queue_name), task_data))
+            if self.client is None:
+                await self.connect()
+                assert self.client is not None
+            await maybe_await(self.client.lpush(key, entry))
 
     async def dequeue(self, queue_name: str, poll_seconds: int = 0) -> bytes | None:
-        """Retrieve next task from queue using Reliable Queue pattern.
-
-        Args:
-            queue_name: Name of the queue
-            poll_seconds: Seconds to poll for task (0 = non-blocking)
-
-        Returns:
-            Serialized task data or None if queue empty
-
-        Implementation:
-            Uses LMOVE to atomically move task from main queue to processing list.
-            The processing list retains deliveries until they are settled or recovered manually.
-        """
-
-        if self.client is None:
-            await self.connect()
-            assert self.client is not None
-
-        # Process delayed tasks: use background task if running, else inline fallback
-        # This ensures delayed tasks work even if start_delayed_processor() wasn't called
+        """Claim a FIFO job and atomically record its visibility deadline."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + poll_seconds
+        key = _queue_key(queue_name)
+        keys = [key, f"{key}:leased", f"{key}:leases"]
         if queue_name not in self._delayed_queues:
-            # Background processor not active for this queue - process inline
-            await self._process_delayed_tasks(queue_name)
-
-        main_key = _queue_key(queue_name)
-        processing_key = f"{_queue_key(queue_name)}:processing"
-
-        # Atomically move from main queue to processing list (Reliable Queue pattern)
-        if poll_seconds > 0:
-            # BLMOVE: blocking version with timeout
-            result: bytes | None = await maybe_await(
-                self.client.blmove(main_key, processing_key, poll_seconds, "RIGHT", "LEFT")
-            )
-            return result
-        else:
-            # LMOVE: non-blocking version
-            return await maybe_await(self.client.lmove(main_key, processing_key, "RIGHT", "LEFT"))
+            keys.append(f"{key}:delayed")
+        try:
+            while True:
+                lease = uuid4().bytes
+                body = await self._run_script(
+                    CLAIM,
+                    len(keys),
+                    *keys,
+                    lease,
+                    DEFAULT_VISIBILITY_TIMEOUT,
+                    ENTRY_PREFIX,
+                    _DELAYED_BATCH_SIZE,
+                )
+                if body is not None:
+                    return RedisReceipt(body, queue_name, lease)
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return None
+                await asyncio.sleep(min(0.1, remaining))
+        except AuthenticationError:
+            raise
+        except (RedisConnectionError, RedisTimeoutError) as error:
+            raise ConnectionError("Redis dequeue failed") from error
 
     async def ack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Remove the delivery and record its completion once."""
         await self._finish_task(queue_name, receipt_handle, "completed")
 
     async def nack(self, queue_name: str, receipt_handle: bytes) -> None:
-        """Atomically requeue a delivery still present in the processing list."""
-        await self._requeue(queue_name, receipt_handle, "processing")
+        """Return the current lease to the queue without affecting a newer delivery."""
+        if not isinstance(receipt_handle, RedisReceipt):
+            await self._requeue(queue_name, receipt_handle, "processing")
+            return
+        if receipt_handle.queue != queue_name:
+            return
+
+        key = _queue_key(queue_name)
+        await self._run_script(
+            REQUEUE, 3, f"{key}:leased", f"{key}:leases", key, receipt_handle.token
+        )
 
     async def _requeue(
         self, queue_name: str, raw_bytes: bytes, source: Literal["processing", "dead"]
     ) -> bool:
-        if self.client is None:
-            await self.connect()
-            assert self.client is not None
-
         key = _queue_key(queue_name)
-        removed = await maybe_await(
-            self.client.eval(
-                _REQUEUE_TASK,
-                2,
-                f"{key}:{source}",
-                key,
-                raw_bytes,
-                "RPUSH" if source == "dead" else "LPUSH",
-            )
+        removed = await self._run_script(
+            _REQUEUE_TASK,
+            2,
+            f"{key}:{source}",
+            key,
+            raw_bytes,
+            "RPUSH" if source == "dead" else "LPUSH",
         )
         return bool(removed)
 
@@ -329,15 +317,22 @@ class RedisDriver(BaseDriver):
         await self._finish_task(queue_name, receipt_handle, "failed")
 
     async def _finish_task(self, queue_name: str, receipt_handle: bytes, status: str) -> None:
-        if self.client is None:
-            await self.connect()
-            assert self.client is not None
-
         key = _queue_key(queue_name)
-        keys = [f"{key}:processing", f"{key}:stats:{status}"]
+        if not isinstance(receipt_handle, RedisReceipt):
+            keys = [f"{key}:processing", f"{key}:stats:{status}"]
+            if status == "completed" and self.keep_completed_tasks:
+                keys.append(f"{key}:completed")
+            await self._run_script(_FINISH_TASK, len(keys), *keys, receipt_handle)
+            return
+
+        if receipt_handle.queue != queue_name:
+            return
+        keys = [f"{key}:leased", f"{key}:leases", f"{key}:stats:{status}"]
+        args: list[bytes] = [receipt_handle.token]
         if status == "completed" and self.keep_completed_tasks:
             keys.append(f"{key}:completed")
-        await maybe_await(self.client.eval(_FINISH_TASK, len(keys), *keys, receipt_handle))
+            args.append(receipt_handle)
+        await self._run_script(FINISH, len(keys), *keys, *args)
 
     async def get_queue_size(
         self,
@@ -360,35 +355,29 @@ class RedisDriver(BaseDriver):
             await self.connect()
             assert self.client is not None
 
-        size: int = await maybe_await(self.client.llen(_queue_key(queue_name)))
-
-        if include_delayed:
-            delayed_size: int = await maybe_await(
-                self.client.zcard(f"{_queue_key(queue_name)}:delayed")
-            )
-            size += delayed_size
-
-        if include_in_flight:
-            processing_size: int = await maybe_await(
-                self.client.llen(f"{_queue_key(queue_name)}:processing")
-            )
-            size += processing_size
-
-        return size
+        key = _queue_key(queue_name)
+        if not include_delayed and not include_in_flight:
+            return await maybe_await(self.client.llen(key))
+        async with self.client.pipeline(transaction=False) as pipe:
+            pipe.llen(key)
+            if include_delayed:
+                pipe.zcard(f"{key}:delayed")
+            if include_in_flight:
+                pipe.llen(f"{key}:processing")
+                pipe.zcard(f"{key}:leases")
+            return sum(await pipe.execute())
 
     async def _process_delayed_tasks(self, queue_name: str) -> int:
-        """Promote one batch without transferring the message bodies through the client."""
-        assert self.client is not None
-        main_key = _queue_key(queue_name)
-        return await maybe_await(
-            self.client.eval(
-                _PROMOTE_DELAYED_TASKS,
-                2,
-                f"{main_key}:delayed",
-                main_key,
-                time(),
-                _DELAYED_BATCH_SIZE,
-            )
+        """Promote due jobs and reclaim expired leases in bounded batches."""
+        key = _queue_key(queue_name)
+        return await self._run_script(
+            MAINTAIN,
+            4,
+            key,
+            f"{key}:leased",
+            f"{key}:leases",
+            f"{key}:delayed",
+            _DELAYED_BATCH_SIZE,
         )
 
     # --- Metadata / Inspection methods -------------------------------------------------
@@ -405,22 +394,26 @@ class RedisDriver(BaseDriver):
             await self.connect()
             assert self.client is not None
 
-        depth = int(await maybe_await(self.client.llen(_queue_key(queue))))
-        processing = int(await maybe_await(self.client.llen(f"{_queue_key(queue)}:processing")))
-        completed_raw = await maybe_await(self.client.get(f"{_queue_key(queue)}:stats:completed"))
-        completed_total = int(completed_raw or 0)
-        failed_raw = await maybe_await(self.client.get(f"{_queue_key(queue)}:stats:failed"))
-        failed_total = int(failed_raw or 0)
-
+        async with self.client.pipeline(transaction=False) as pipe:
+            self._queue_stats_commands(pipe, queue)
+            depth, legacy, leases, (completed, failed) = await pipe.execute()
         return {
             "name": queue,
             "depth": depth,
-            "processing": processing,
-            "completed_total": completed_total,
-            "failed_total": failed_total,
+            "processing": legacy + leases,
+            "completed_total": int(completed or 0),
+            "failed_total": int(failed or 0),
             "avg_duration_ms": None,
             "throughput_per_minute": None,
         }
+
+    @staticmethod
+    def _queue_stats_commands(pipe: Pipeline, queue: str) -> None:
+        key = _queue_key(queue)
+        pipe.llen(key)
+        pipe.llen(f"{key}:processing")
+        pipe.zcard(f"{key}:leases")
+        pipe.mget(f"{key}:stats:completed", f"{key}:stats:failed")
 
     async def get_all_queue_names(self) -> list[str]:
         """Return all queue names discovered by key patterns.
@@ -437,7 +430,7 @@ class RedisDriver(BaseDriver):
         # but to keep compatibility we'll use scan until cursor==0
         cur = 0
         while True:
-            cur, keys = await maybe_await(self.client.scan(cur))
+            cur, keys = await maybe_await(self.client.scan(cur, match="queue:*"))
             for k in keys:
                 # keys are bytes because decode_responses=False
                 if isinstance(k, bytes):
@@ -473,13 +466,16 @@ class RedisDriver(BaseDriver):
         completed = 0
         failed = 0
 
-        for q in queues:
-            pending += int(await maybe_await(self.client.llen(_queue_key(q))))
-            running += int(await maybe_await(self.client.llen(f"{_queue_key(q)}:processing")))
-            completed_raw = await maybe_await(self.client.get(f"{_queue_key(q)}:stats:completed"))
-            completed += int(completed_raw or 0)
-            failed_raw = await maybe_await(self.client.get(f"{_queue_key(q)}:stats:failed"))
-            failed += int(failed_raw or 0)
+        for batch in batched(queues, 100):
+            async with self.client.pipeline(transaction=False) as pipe:
+                for queue in batch:
+                    self._queue_stats_commands(pipe, queue)
+                results = await pipe.execute()
+            for depth, legacy, leases, (done_count, failed_count) in batched(results, 4):
+                pending += depth
+                running += legacy + leases
+                completed += int(done_count or 0)
+                failed += int(failed_count or 0)
 
         total = pending + running + completed + failed
         return {
@@ -491,7 +487,7 @@ class RedisDriver(BaseDriver):
         }
 
     async def get_running_tasks(self, limit: int = 50, offset: int = 0) -> list[tuple[bytes, str]]:
-        """Return raw task bytes for tasks currently in processing lists.
+        """Return raw task bytes for in-flight deliveries.
 
         Returns:
             List of (raw_bytes, queue_name) tuples for running tasks
@@ -523,19 +519,33 @@ class RedisDriver(BaseDriver):
         total = 0
         for name in queues:
             key = _queue_key(name)
-            for task_status, list_key in (("pending", key), ("running", f"{key}:processing")):
+            for task_status, list_key in (
+                ("pending", key),
+                ("running", f"{key}:processing"),
+                ("running", f"{key}:leases"),
+            ):
                 if status is not None and status != task_status:
                     continue
-                count = await maybe_await(self.client.llen(list_key))
+                is_lease_set = list_key.endswith(":leases")
+                count = await maybe_await(
+                    self.client.zcard(list_key) if is_lease_set else self.client.llen(list_key)
+                )
                 start = max(0, offset - total)
                 total += count
                 remaining = limit - len(results)
                 if start >= count or remaining <= 0:
                     continue
-                items = await maybe_await(
-                    self.client.lrange(list_key, start, min(start + remaining, count) - 1)
+                end = min(start + remaining, count) - 1
+                if is_lease_set:
+                    ids = await maybe_await(self.client.zrange(list_key, start, end, desc=True))
+                    items = (
+                        await maybe_await(self.client.hmget(f"{key}:leased", ids)) if ids else []
+                    )
+                else:
+                    items = await maybe_await(self.client.lrange(list_key, start, end))
+                results.extend(
+                    (entry_body(raw), name, task_status) for raw in items if raw is not None
                 )
-                results.extend((bytes(raw), name, task_status) for raw in items)
 
         return results, total
 
@@ -585,7 +595,7 @@ class RedisDriver(BaseDriver):
     async def delete_raw_task(self, queue_name: str, raw_bytes: bytes) -> bool:
         """Delete a task by its raw serialized bytes.
 
-        Uses LREM to remove the exact bytes from pending, processing, and dead lists.
+        Matches pending, in-flight and dead-letter deliveries.
 
         Args:
             queue_name: Name of the queue containing the task
@@ -598,16 +608,36 @@ class RedisDriver(BaseDriver):
             await self.connect()
             assert self.client is not None
 
-        removed = 0
-        for key_suffix in ("", ":processing", ":dead"):
-            key = f"{_queue_key(queue_name)}{key_suffix}"
-            # LREM returns count of removed elements
-            count: int = await maybe_await(
-                self.client.lrem(key, 1, raw_bytes)  # type: ignore[arg-type]
-            )
-            removed += count
+        key = _queue_key(queue_name)
+        async with self.client.pipeline(transaction=False) as pipe:
+            for suffix in ("", ":processing", ":dead"):
+                pipe.lrem(f"{key}{suffix}", 1, raw_bytes)  # type: ignore[arg-type]
+            removed = any(await pipe.execute())
+        if removed:
+            return True
 
-        return removed > 0
+        # Framed jobs carry scheduling metadata ahead of the serialized task body.
+        pending = await maybe_await(self.client.llen(key))
+        for start in range(0, pending, _DELAYED_BATCH_SIZE):
+            entries = await maybe_await(
+                self.client.lrange(key, start, start + _DELAYED_BATCH_SIZE - 1)
+            )
+            for entry in entries:
+                if entry_body(entry) == raw_bytes and await maybe_await(
+                    self.client.lrem(key, 1, entry)
+                ):
+                    return True
+
+        cursor = 0
+        while True:
+            cursor, entries = await maybe_await(self.client.hscan(f"{key}:leased", cursor))
+            for lease, entry in entries.items():
+                if entry_body(entry) == raw_bytes and await self._run_script(
+                    FINISH, 2, f"{key}:leased", f"{key}:leases", lease
+                ):
+                    return True
+            if cursor == 0:
+                return False
 
     async def retry_raw_task(self, queue_name: str, raw_bytes: bytes) -> bool:
         """Move the matching dead-letter entry to the front of the queue."""

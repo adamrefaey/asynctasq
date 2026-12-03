@@ -59,11 +59,14 @@ class TaskExecutor:
         driver: BaseDriver | None = None,
         serializer: TaskSerializer | None = None,
         repository: TaskRepository | None = None,
+        *,
+        config: Config | None = None,
     ) -> None:
         """Initialize with optional dependencies."""
         self.driver = driver
         self.serializer = serializer
         self.repository = repository
+        self._config = config
 
     async def execute(self, task: BaseTask, timeout: float | None = None) -> None:
         """Execute task with timeout (framework entry point).
@@ -96,9 +99,15 @@ class TaskExecutor:
         Returns:
             True to retry, False if permanently failed
         """
-        config = Config.get()
+        config = self._config or Config.get()
         max_attempts = task.config.get("max_attempts", config.task_defaults.max_attempts)
-        return task._current_attempt < max_attempts and task.should_retry(exception)
+        if task._current_attempt >= max_attempts:
+            return False
+        try:
+            return task.should_retry(exception)
+        except Exception:
+            logger.exception("Task %s retry policy failed", task._task_id)
+            return False
 
     async def handle_failed(self, task: BaseTask, exception: Exception) -> None:
         """Call task.failed() hook when retries exhausted (best-effort).

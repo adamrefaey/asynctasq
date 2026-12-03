@@ -18,6 +18,7 @@ from asynctasq.tasks.infrastructure.process_pool_manager import (
     get_default_manager,
     get_warm_event_loop,
     increment_fallback_count,
+    run_in_process_pool,
 )
 from asynctasq.utils.loop import run
 
@@ -81,13 +82,10 @@ class AsyncProcessTask(BaseTask):
             Result from the execute() method executed in a subprocess
         """
         # Get process pool (auto-initializes if needed)
-        pool = get_default_manager().get_async_pool()
+        manager = get_default_manager()
+        pool = manager.get_async_pool()
 
-        # Get current event loop
-        loop = asyncio.get_running_loop()
-
-        # Run execute() in process pool with warm event loop or fallback runner
-        return await loop.run_in_executor(pool, self._run_async_in_process)
+        return await run_in_process_pool(manager, pool, self._run_async_in_process)
 
     def _run_async_in_process(self) -> Any:
         """Run async execute() using warm event loop with fallback.

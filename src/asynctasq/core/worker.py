@@ -1,12 +1,15 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from importlib import import_module
 import logging
+from math import isfinite
 import signal
 import socket
+from threading import current_thread, main_thread
 import traceback
-from typing import Any
+from typing import TYPE_CHECKING, Any, ClassVar
 import uuid
 
 from rich.panel import Panel
@@ -24,6 +27,9 @@ from asynctasq.tasks.services.executor import TaskExecutor
 from asynctasq.tasks.services.serializer import TaskSerializer
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from asynctasq.tasks.infrastructure.process_pool_manager import ProcessPoolManager
 
 
 class Worker:
@@ -45,6 +51,10 @@ class Worker:
     process_pool_size: int | None
     process_pool_max_tasks_per_child: int | None
 
+    _active_workers: ClassVar[set["Worker"]] = set()
+    _signal_workers: ClassVar[set["Worker"]] = set()
+    _previous_signals: ClassVar[dict[signal.Signals, Any]] = {}
+
     def __init__(
         self,
         queue_driver: BaseDriver,
@@ -60,9 +70,19 @@ class Worker:
         *,
         config: Config | None = None,
     ) -> None:
+        if concurrency < 1:
+            raise ValueError("Worker concurrency must be positive")
+        if max_tasks is not None and max_tasks < 0:
+            raise ValueError("Worker max_tasks must be nonnegative")
+        if not isfinite(heartbeat_interval) or heartbeat_interval <= 0:
+            raise ValueError("Worker heartbeat_interval must be positive and finite")
+
         self.queue_driver = queue_driver
         self.queues = list(queues) if queues else ["default"]
         self.concurrency = concurrency
+        self._poll_seconds = (
+            getattr(type(queue_driver), "preferred_poll_seconds", 0) if len(self.queues) == 1 else 0
+        )
         self.max_tasks = max_tasks  # None = continuous operation, N = stop after N tasks
         # Use serializer from config if not provided
         self.serializer = serializer or MsgspecSerializer()
@@ -75,13 +95,15 @@ class Worker:
         self.process_pool_max_tasks_per_child = process_pool_max_tasks_per_child
 
         self._running = False
+        self._started = False
         self._tasks: set[asyncio.Task[None]] = set()
         self._tasks_processed = 0
         self._start_time: datetime | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._process_manager: ProcessPoolManager | None = None
         self._config = config if config is not None else Config.get()
         self._task_serializer = TaskSerializer(self.serializer, config=self._config)
-        self._task_executor = TaskExecutor()
+        self._task_executor = TaskExecutor(config=self._config)
 
     def _display_startup_banner(self) -> None:
         """Display a beautiful startup banner with worker configuration."""
@@ -118,93 +140,114 @@ class Worker:
         console.print(panel)
         console.print()
 
-    async def start(self) -> None:
-        """Initialize worker and begin processing tasks until shutdown.
-
-        Sets up uvloop, connects to queue driver, initializes process pool if configured,
-        registers signal handlers, and enters the main polling loop. Blocks until shutdown
-        signal (SIGTERM/SIGINT) or max_tasks limit reached. Cleanup is always performed
-        to ensure graceful shutdown.
-
-        Raises
-        ------
-        Exception
-            Any unhandled exception from the worker loop is propagated after cleanup
-        """
+    async def start(self, *, handle_signals: bool = True) -> None:
+        """Run on the caller's event loop until shutdown or the task limit."""
+        if self._started:
+            raise RuntimeError("Worker is already running")
         for module in self._config.task_modules:
             import_module(module)
 
-        # Use uvloop as the event loop policy if available (optional)
-        try:
-            import uvloop
-
-            asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-            logger.info("Using uvloop event loop policy")
-        except ImportError:
-            logger.info("uvloop not available, using default event loop policy")
-
-        # Display startup banner
         self._display_startup_banner()
-
-        self._running = True
-        self._start_time = datetime.now(UTC)
-
-        # Ensure driver is connected
-        await self.queue_driver.connect()
-
-        # Start background delayed task processor for RedisDriver
-        # This moves ready delayed tasks to main queue periodically instead of on every dequeue
-        if hasattr(self.queue_driver, "start_delayed_processor"):
-            for queue in self.queues:
-                self.queue_driver.start_delayed_processor(queue)
-
-        # Initialize ProcessPoolManager if configured
-        if self.process_pool_size is not None or self.process_pool_max_tasks_per_child is not None:
-            from asynctasq.tasks.infrastructure.process_pool_manager import (
-                ProcessPoolManager,
-                set_default_manager,
-            )
-
-            logger.info(
-                "Initializing ProcessPoolManager: size=%s, max_tasks_per_child=%s",
-                self.process_pool_size,
-                self.process_pool_max_tasks_per_child,
-            )
-            manager = ProcessPoolManager(
-                sync_max_workers=self.process_pool_size,
-                async_max_workers=self.process_pool_size,
-                sync_max_tasks_per_child=self.process_pool_max_tasks_per_child,
-                async_max_tasks_per_child=self.process_pool_max_tasks_per_child,
-            )
-            await manager.initialize()
-            set_default_manager(manager)
-
-        # Setup signal handlers
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, self._handle_shutdown)
+        logger.info("Using %s event loop", type(loop).__name__)
+        with self._shutdown_handlers(loop, handle_signals):
+            self._started = self._running = True
+            self._tasks_processed = 0
+            self._start_time = datetime.now(UTC)
+            self._active_workers.add(self)
+            try:
+                with ExitStack() as resources:
+                    await self.queue_driver.connect()
+                    start_delayed_processor = getattr(
+                        self.queue_driver, "start_delayed_processor", None
+                    )
+                    if start_delayed_processor is not None:
+                        for queue in self.queues:
+                            start_delayed_processor(queue)
+                    if (
+                        self.process_pool_size is not None
+                        or self.process_pool_max_tasks_per_child is not None
+                    ):
+                        from asynctasq.tasks.infrastructure.process_pool_manager import (
+                            ProcessPoolManager,
+                            use_process_pool,
+                        )
 
-        # Emit worker_online event via global emitters
-        await EventRegistry.emit(
-            WorkerEvent(
-                event_type=EventType.WORKER_ONLINE,
-                worker_id=self.worker_id,
-                hostname=self.hostname,
-                queues=tuple(self.queues),
-                freq=self.heartbeat_interval,
-            )
-        )
+                        self._process_manager = manager = ProcessPoolManager(
+                            sync_max_workers=self.process_pool_size,
+                            async_max_workers=self.process_pool_size,
+                            sync_max_tasks_per_child=self.process_pool_max_tasks_per_child,
+                            async_max_tasks_per_child=self.process_pool_max_tasks_per_child,
+                        )
+                        resources.enter_context(use_process_pool(manager))
+                        await manager.initialize()
 
-        # Start heartbeat loop
-        # Start heartbeat loop (will call EventRegistry.emit internally)
-        self._heartbeat_task = asyncio.create_task(
-            self._heartbeat_loop(), name=f"{self.worker_id}-heartbeat"
-        )
+                    EventRegistry.emit_nowait(
+                        WorkerEvent(
+                            event_type=EventType.WORKER_ONLINE,
+                            worker_id=self.worker_id,
+                            hostname=self.hostname,
+                            queues=tuple(self.queues),
+                            freq=self.heartbeat_interval,
+                        )
+                    )
+                    self._heartbeat_task = asyncio.create_task(
+                        self._heartbeat_loop(), name=f"{self.worker_id}-heartbeat"
+                    )
+                    # Let a pending fetch return its receipt before releasing the driver.
+                    polling = asyncio.create_task(self._run(), name=f"{self.worker_id}-poll")
+                    try:
+                        await asyncio.shield(polling)
+                    except asyncio.CancelledError:
+                        self._running = False
+                        try:
+                            await asyncio.wait({polling}, timeout=5.0)
+                        finally:
+                            if not polling.done():
+                                polling.cancel()
+                            await asyncio.gather(polling, return_exceptions=True)
+                        raise
+            finally:
+                self._running = False
+                try:
+                    await self._cleanup()
+                finally:
+                    self._active_workers.discard(self)
+                    self._started = False
 
+    @contextmanager
+    def _shutdown_handlers(self, loop: asyncio.AbstractEventLoop, enabled: bool) -> Iterator[None]:
+        """Share process signals between workers on the main thread."""
+        if not enabled or current_thread() is not main_thread():
+            yield
+            return
+
+        workers = self._signal_workers
+        previous = self._previous_signals
+        workers.add(self)
         try:
-            await self._run()
+            if len(workers) == 1:
+                for sig in (signal.SIGTERM, signal.SIGINT):
+                    prior = signal.getsignal(sig)
+                    try:
+                        loop.add_signal_handler(sig, self._stop_signal_workers)
+                    except NotImplementedError:
+                        break
+                    previous[sig] = prior
+            yield
         finally:
-            await self._cleanup()
+            workers.discard(self)
+            if not workers:
+                for sig, prior in previous.items():
+                    loop.remove_signal_handler(sig)
+                    if prior is not None:
+                        signal.signal(sig, prior)
+                previous.clear()
+
+    @staticmethod
+    def _stop_signal_workers() -> None:
+        for worker in Worker._signal_workers:
+            worker._handle_shutdown()
 
     async def _heartbeat_loop(self) -> None:
         """Emit periodic heartbeat events for worker health monitoring.
@@ -244,44 +287,50 @@ class Worker:
                 logger.warning("Failed to send heartbeat: %s", e)
 
     async def _run(self) -> None:
-        """Main worker polling loop - continuously fetches and processes tasks.
-
-        Checks max_tasks limit, waits for concurrency slot if needed, fetches task from
-        queues in round-robin order, spawns background task for processing. Sleeps 0.1s
-        when no tasks available to prevent CPU spinning. Exits on shutdown signal or when
-        max_tasks limit reached.
-        """
+        """Reserve a slot before claiming a delivery in configured queue priority order."""
+        retry_delay = 0.1
         while self._running:
-            # Check if we've reached max tasks (used for testing/batch processing)
-            if self.max_tasks and self._tasks_processed >= self.max_tasks:
-                logger.info(f"Reached max tasks limit: {self.max_tasks}")
+            capacity = self.concurrency
+            if self.max_tasks is not None:
+                capacity = min(capacity, self.max_tasks - self._tasks_processed)
+            if capacity <= 0:
                 break
-
-            # Check if we can accept more tasks
-            if len(self._tasks) >= self.concurrency:
-                # Wait for a task to complete
+            if len(self._tasks) >= capacity:
                 done, _ = await asyncio.wait(self._tasks, return_when=asyncio.FIRST_COMPLETED)
                 self._tasks.difference_update(done)
                 continue
 
-            # Try to get a task from queues (in priority order)
-            fetch_result = await self._fetch_task()
+            try:
+                fetch_result = await self._fetch_task()
+            except (ConnectionError, TimeoutError) as error:
+                if not self._running:
+                    break
+                logger.warning("Queue fetch failed, retrying in %.1fs: %s", retry_delay, error)
+                await asyncio.sleep(retry_delay)
+                retry_delay = min(retry_delay * 2, 5.0)
+                continue
+
+            retry_delay = 0.1
             if fetch_result is None:
-                # No tasks available, sleep briefly then check again
-                # This prevents CPU spinning while still being responsive
-                # Note: asyncio.sleep(0) would yield to event loop without delay
-                await asyncio.sleep(0.1)
-                continue  # Loop continues - worker keeps checking for new tasks
-
+                if self._running:
+                    await asyncio.sleep(0.1)
+                continue
             task_data, queue_name = fetch_result
+            if not self._running:
+                await self._nack(queue_name, task_data)
+                break
 
-            # Create asyncio task to process task
             task = asyncio.create_task(self._process_task(task_data, queue_name))
             self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+            task.add_done_callback(self._task_done)
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("Task handler exited unexpectedly", exc_info=error)
 
     async def _fetch_task(self) -> tuple[bytes, str] | None:
-        """Fetch next available task from configured queues using round-robin polling.
+        """Fetch next available task from configured queues in priority order.
 
         Iterates through queues in order until a task is found. Returns None if all queues
         are empty.
@@ -292,7 +341,12 @@ class Worker:
             Tuple of (serialized_task_data, queue_name) or None if no tasks available
         """
         for queue_name in self.queues:
-            task_data = await self.queue_driver.dequeue(queue_name)
+            if self._poll_seconds:
+                task_data = await self.queue_driver.dequeue(
+                    queue_name, poll_seconds=self._poll_seconds
+                )
+            else:
+                task_data = await self.queue_driver.dequeue(queue_name)
             if task_data is not None:
                 return (task_data, queue_name)
         return None
@@ -318,16 +372,16 @@ class Worker:
         task.mark_attempt_started()
         if not EventRegistry._disabled:
             logger.info("Processing task %s: %s", task._task_id, type(task).__name__)
-        EventRegistry.emit_nowait(
-            TaskEvent(
-                event_type=EventType.TASK_STARTED,
-                task_id=task._task_id,
-                task_name=type(task).__name__,
-                queue=queue_name,
-                worker_id=self.worker_id,
-                attempt=task.current_attempt,
+            EventRegistry.emit_nowait(
+                TaskEvent(
+                    event_type=EventType.TASK_STARTED,
+                    task_id=task._task_id,
+                    task_name=type(task).__name__,
+                    queue=queue_name,
+                    worker_id=self.worker_id,
+                    attempt=task.current_attempt,
+                )
             )
-        )
 
         try:
             await self._task_executor.execute(task)
@@ -342,42 +396,62 @@ class Worker:
             await self._handle_task_failure(task, error, queue_name, start_time, task_data)
             return
 
-        EventRegistry.emit_nowait(
-            TaskEvent(
-                event_type=EventType.TASK_COMPLETED,
-                task_id=task._task_id,
-                task_name=type(task).__name__,
-                queue=queue_name,
-                worker_id=self.worker_id,
-                duration_ms=int((datetime.now(UTC) - start_time).total_seconds() * 1000),
-            )
-        )
         if not EventRegistry._disabled:
+            EventRegistry.emit_nowait(
+                TaskEvent(
+                    event_type=EventType.TASK_COMPLETED,
+                    task_id=task._task_id,
+                    task_name=type(task).__name__,
+                    queue=queue_name,
+                    worker_id=self.worker_id,
+                    duration_ms=int((datetime.now(UTC) - start_time).total_seconds() * 1000),
+                )
+            )
             logger.info("Task %s completed successfully", task._task_id)
         await self._ack(queue_name, task_data, task._task_id)
         self._tasks_processed += 1
 
+    async def _settle(
+        self,
+        operation: Callable[[str, bytes], Awaitable[None]],
+        queue_name: str,
+        task_data: bytes,
+    ) -> None:
+        try:
+            await asyncio.wait_for(operation(queue_name, task_data), timeout=5.0)
+        except BaseException:
+            abandon_receipt = getattr(self.queue_driver, "_abandon_receipt", None)
+            if abandon_receipt is not None:
+                try:
+                    await asyncio.wait_for(abandon_receipt(queue_name, task_data), timeout=5.0)
+                except Exception:
+                    logger.exception("Failed to release a delivery on queue %r", queue_name)
+            raise
+
     async def _ack(self, queue_name: str, task_data: bytes, task_id: str) -> None:
         try:
-            await asyncio.wait_for(self.queue_driver.ack(queue_name, task_data), timeout=5.0)
+            await self._settle(self.queue_driver.ack, queue_name, task_data)
         except TimeoutError:
             logger.error("Ack timeout for task %s on queue %r", task_id, queue_name)
         except Exception as error:
             logger.error(
-                "Failed to acknowledge task %s on queue %r: %s", task_id, queue_name, error
+                "Failed to acknowledge task %s on queue %r: %s",
+                task_id,
+                queue_name,
+                error,
+                exc_info=True,
             )
-            logger.exception(error)
 
     async def _nack(self, queue_name: str, task_data: bytes) -> None:
         try:
-            await asyncio.wait_for(self.queue_driver.nack(queue_name, task_data), timeout=5.0)
+            await self._settle(self.queue_driver.nack, queue_name, task_data)
         except Exception:
             logger.exception("Failed to return task delivery to queue %r", queue_name)
 
     async def _mark_failed(self, queue_name: str, task_data: bytes) -> None:
         mark_failed = getattr(self.queue_driver, "mark_failed", self.queue_driver.ack)
         try:
-            await asyncio.wait_for(mark_failed(queue_name, task_data), timeout=5.0)
+            await self._settle(mark_failed, queue_name, task_data)
         except Exception:
             logger.exception("Failed to remove rejected task delivery from queue %r", queue_name)
 
@@ -501,7 +575,7 @@ class Worker:
             "tasks_processed": self._tasks_processed,
             "active_tasks": len(self._tasks),
             "queues": self.queues,
-            "process_pool": get_default_manager().get_stats(),
+            "process_pool": (self._process_manager or get_default_manager()).get_stats(),
         }
 
     def _handle_shutdown(self) -> None:
@@ -513,52 +587,63 @@ class Worker:
         logger.info("Shutdown signal received")
         self._running = False
 
+    @classmethod
+    def _uses_driver(cls, driver: BaseDriver) -> bool:
+        return any(worker.queue_driver is driver for worker in cls._active_workers.copy())
+
     async def _cleanup(self) -> None:
-        """Perform graceful cleanup and resource deallocation on worker shutdown.
+        """Drain tasks and release this worker's resources."""
+        from .dispatcher import _dispatcher_owns_driver
 
-        Cancels heartbeat task, waits for in-flight tasks, shuts down process pool,
-        emits WORKER_OFFLINE event, closes event emitter, and disconnects driver.
-        Blocks until complete. Called automatically in finally block of start().
-        """
         logger.info("Waiting for running tasks to complete...")
+        try:
+            if self._heartbeat_task is not None:
+                self._heartbeat_task.cancel()
+                await asyncio.gather(self._heartbeat_task, return_exceptions=True)
+                self._heartbeat_task = None
 
-        # Cancel heartbeat task
-        if self._heartbeat_task:
-            self._heartbeat_task.cancel()
-            try:
-                await self._heartbeat_task
-            except asyncio.CancelledError:
-                pass
+            if self._tasks:
+                await asyncio.wait(self._tasks)
+        finally:
+            self._active_workers.discard(self)
+            last_worker = not self._active_workers
+            if not self._uses_driver(self.queue_driver) and not _dispatcher_owns_driver(
+                self.queue_driver
+            ):
+                try:
+                    await self.queue_driver.disconnect()
+                except Exception:
+                    logger.exception("Failed to disconnect the worker driver")
 
-        if self._tasks:
-            await asyncio.wait(self._tasks)
-
-        # Shutdown process pool if initialized (graceful - wait for in-flight tasks)
         from asynctasq.tasks.infrastructure.process_pool_manager import get_default_manager
 
-        manager = get_default_manager()
-        if manager.is_initialized():
-            logger.info("Shutting down process pool...")
-            await manager.shutdown(wait=True, cancel_futures=False)
+        managers = [self._process_manager] if self._process_manager is not None else []
+        self._process_manager = None
+        if last_worker and not self._active_workers:
+            manager = get_default_manager()
+            if all(manager is not owned for owned in managers):
+                managers.append(manager)
+        for manager in managers:
+            try:
+                await manager.shutdown()
+            except Exception:
+                logger.exception("Failed to shut down the process pool")
 
-        # Emit worker_offline event and close global emitters
         uptime = (
             int((datetime.now(UTC) - self._start_time).total_seconds()) if self._start_time else 0
         )
-        await EventRegistry.emit(
-            WorkerEvent(
-                event_type=EventType.WORKER_OFFLINE,
-                worker_id=self.worker_id,
-                hostname=self.hostname,
-                processed=self._tasks_processed,
-                uptime_seconds=uptime,
-            )
+        event = WorkerEvent(
+            event_type=EventType.WORKER_OFFLINE,
+            worker_id=self.worker_id,
+            hostname=self.hostname,
+            processed=self._tasks_processed,
+            uptime_seconds=uptime,
         )
-
-        # Close any registered global emitters
-        await EventRegistry.close_all()
-
-        # Disconnect driver
-        await self.queue_driver.disconnect()
+        if last_worker and not self._active_workers:
+            await EventRegistry.flush()
+            await EventRegistry.emit(event)
+            await EventRegistry.close_all()
+        else:
+            EventRegistry.emit_nowait(event)
 
         logger.info("Worker shutdown complete")

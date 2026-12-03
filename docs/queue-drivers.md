@@ -42,7 +42,7 @@ All drivers implement the same `BaseDriver` interface, providing:
 ✅ **Reliable dequeue** - Atomic operations with in-flight delivery tracking
 ✅ **Acknowledgments** - ACK/NACK for reliable processing
 ✅ **Delayed tasks** - Schedule tasks for future execution
-✅ **Visibility timeout** - Automatic redelivery after a lease expires (PostgreSQL/MySQL/SQS)
+✅ **Visibility timeout** - Automatic redelivery after a lease expires (Redis/PostgreSQL/MySQL/SQS)
 ✅ **Connection pooling** - Efficient resource utilization
 ✅ **Retry strategies** - Exponential backoff for failed tasks (PostgreSQL/MySQL)
 ✅ **Dead-letter queue** - Failed task handling (PostgreSQL/MySQL/SQS)
@@ -53,13 +53,17 @@ All drivers implement the same `BaseDriver` interface, providing:
 
 **Features:**
 
-- Reliable Queue Pattern using `LMOVE` (atomic operations)
-- Delayed tasks with Sorted Sets (score = Unix timestamp)
-- Processing list for in-flight deliveries. Recovery after a worker crash is manual.
-- Connection pooling for optimal performance
-- RESP3 protocol support
+- FIFO delivery with atomic claims and a separate lease for each delivery
+- Redis server time drives delayed promotion and lease recovery, with up to 128 of each per pass.
+- Connection pooling and RESP3
 
-The driver requires Redis 6.2 or later. Worker ACLs need `LMOVE` and `EVAL` and must also allow the commands used inside the scripts. Delayed promotion uses `ZRANGEBYSCORE`, `LPUSH`, and `ZREM` in batches of up to 128. Settlement uses `LPOS`, `LREM`, `LPUSH`, and `INCR`. Retrying a dead-letter entry also uses `RPUSH`.
+The driver requires Redis 6.2 or later and a single writable Redis endpoint. Worker ACLs must allow `EVALSHA`, `EVAL`, and the commands invoked by the scripts. A direct dequeue can promote due jobs, reclaim expired leases, and claim a job in one Redis request. Claims use `LINDEX`, `LTRIM`, `HSET`, `ZADD`, and `TIME`. Delayed promotion and recovery also use `ZRANGEBYSCORE`, `LPUSH`, `ZREM`, `HGET`, and `HDEL`. Settlement uses `HEXISTS`, `HGET`, `HDEL`, `ZREM`, `LPUSH`, and `INCR`. Operations on legacy processing and dead-letter lists also use `LPOS`, `LREM`, and `RPUSH`.
+
+New jobs use [`visibility_timeout`](configuration.md#visibility-timeout-warning) to set their lease length. Acknowledgment and rejection require the original receipt returned by `dequeue()`. Once a delivery is reclaimed, its previous receipt can no longer settle it.
+
+### Upgrading Redis queues
+
+Deploy upgraded workers before producing new delayed jobs or jobs with a custom visibility timeout. Stop older workers first because those jobs include new scheduling metadata. Existing ready and delayed jobs remain readable. Move any abandoned deliveries out of each legacy `queue:<name>:processing` list and back into its ready list after confirming the older consumers have stopped. Legacy processing entries have no recorded visibility deadline. Queue names ending in `:leased` or `:leases` are reserved.
 
 **Installation:**
 
@@ -102,9 +106,10 @@ init({
 
 **Architecture:**
 
-- Immediate tasks: Redis List at `queue:{name}`
-- Processing tasks: Redis List at `queue:{name}:processing`
-- Delayed tasks: Sorted Set at `queue:{name}:delayed`
+- Ready jobs go into the list at `queue:{name}`.
+- In-flight payloads go into the hash at `queue:{name}:leased`.
+- In-flight deadlines go into the sorted set at `queue:{name}:leases`.
+- Delayed jobs go into the sorted set at `queue:{name}:delayed`.
 
 **Use cases:** Production apps, microservices, distributed systems, high-throughput scenarios
 
@@ -330,12 +335,15 @@ init({
 - Direct exchange pattern for simple routing
 - Delayed tasks without plugins (timestamp-based)
 - Auto-reconnection with connect_robust for resilience
-- Fair task distribution via prefetch_count
 - Persistent messages for reliability
 - Queue auto-creation on-demand
 - Message acknowledgments for reliable processing
 
 **Requirements:** RabbitMQ server 3.8+ (no plugins required)
+
+Each scan examines up to 128 delayed messages. When a backlog exceeds that size, the processor republishes future jobs at the tail before acknowledging their original deliveries. This gives later jobs a turn and bounds work per scan. On a large backlog, a job can become due several polling intervals before its batch is reached. Use classic delayed queues with RabbitMQ 4.0–4.2 because a quorum queue on those versions counts polling requeues toward its delivery limit. [RabbitMQ delivery limits](https://www.rabbitmq.com/docs/quorum-queues#poison-message-handling)
+
+Existing delayed queues must match the declared queue properties, including the dead-letter exchange and routing key. RabbitMQ rejects incompatible declarations and preserves the existing queue. [RabbitMQ queue declarations](https://www.rabbitmq.com/docs/queues#declaration-and-property-equivalence)
 
 **Installation:**
 
@@ -372,7 +380,9 @@ init({
 | ---------------- | ----- | ------------- | ----------------------------------------------------------------- |
 | `url`            | `str` | **Required**  | AMQP connection URL (e.g., `'amqp://user:pass@host:port/'`)       |
 | `exchange_name`  | `str` | `'asynctasq'` | Direct exchange name for routing messages                         |
-| `prefetch_count` | `int` | `1`           | Number of messages to prefetch per worker (1 = fair distribution) |
+| `prefetch_count` | `int` | `1`           | AMQP prefetch for broker-pushed deliveries                       |
+
+AsyncTasQ workers fetch with `basic.get`. Worker `concurrency` limits how many tasks each worker processes at once. RabbitMQ applies prefetch to subscriptions that receive pushed deliveries. [RabbitMQ prefetch and polling](https://www.rabbitmq.com/docs/confirms#prefetch-and-polling-consumers)
 
 **Architecture:**
 
@@ -596,7 +606,6 @@ Exchanges and queues are declared automatically:
 - Durable direct exchange
 - Durable queues (not auto-delete)
 - Persistent messages
-- Fair distribution (prefetch_count=1)
 
 ---
 
@@ -641,7 +650,7 @@ Exchanges and queues are declared automatically:
 - Use `VACUUM` (PostgreSQL) or `OPTIMIZE TABLE` (MySQL) periodically
 
 **RabbitMQ:**
-- Set appropriate `prefetch_count` (1 for fair distribution, higher for throughput)
+- Tune worker `concurrency` for the workload
 - Monitor queue length and consumer count
 - Use separate vhosts for isolation
 
@@ -727,8 +736,7 @@ GROUP BY queue_name;
 ### High Availability
 
 **Redis:**
-- Use Redis Cluster or Sentinel for failover
-- Configure read replicas for scaling
+- Expose the current primary through a failover-aware writable endpoint
 - Enable persistence (RDB + AOF)
 
 **PostgreSQL/MySQL:**
@@ -743,13 +751,13 @@ GROUP BY queue_name;
 
 **RabbitMQ:**
 - Use clustered RabbitMQ for high availability
-- Configure mirrored queues
+- Use quorum queues for replicated delivery
 - Use federation for multi-datacenter setups
 
 ### Cost Optimization
 
 **AWS SQS:**
-- Minimize empty receives (use long polling)
+- Workers use one-second long polling when subscribed to a single SQS queue.
 - Batch operations when possible
 - Delete messages promptly after processing
 - Use standard queues unless FIFO required

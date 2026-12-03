@@ -22,12 +22,14 @@ Note:
 import asyncio
 from collections.abc import AsyncGenerator
 from time import time
+from unittest.mock import patch
 
 import aio_pika
 from aio_pika.abc import AbstractRobustConnection
-from pytest import fixture, main, mark
+from pytest import fixture, main, mark, raises
 import pytest_asyncio
 
+from asynctasq.core.worker import Worker
 from asynctasq.drivers.rabbitmq_driver import RabbitMQDriver
 
 # Test configuration
@@ -133,9 +135,87 @@ async def clean_queues(
 class TestRabbitMQDriverWithRealRabbitMQ:
     """Integration tests for RabbitMQDriver using real RabbitMQ.
 
-    Tests validate AMQP operations, delayed messages via TTL, message acknowledgments,
+    Tests validate AMQP operations, scheduled messages, message acknowledgments,
     and queue management.
     """
+
+    @mark.asyncio
+    async def test_bounded_scan_rotates_future_jobs_so_due_jobs_get_a_turn(
+        self, rabbitmq_driver: RabbitMQDriver, monkeypatch
+    ) -> None:
+        driver = rabbitmq_driver
+        clock = time()
+        monkeypatch.setattr("asynctasq.drivers.rabbitmq_driver._DELAYED_BATCH_SIZE", 3)
+        monkeypatch.setattr("asynctasq.drivers.rabbitmq_driver.current_time", lambda: clock)
+        for _ in range(4):
+            await driver.enqueue("default", b"future", delay_seconds=60)
+        await driver.enqueue("default", b"due", delay_seconds=1)
+        clock += 2
+
+        exchange = driver._delayed_exchange
+        assert exchange is not None
+        with patch.object(type(exchange), "publish", side_effect=RuntimeError("Publish failed")):
+            with raises(RuntimeError, match="Publish failed"):
+                await driver._process_delayed_tasks("default")
+        assert await driver.get_queue_size("default", True, False) == 5
+
+        await driver._process_delayed_tasks("default")
+        assert await driver.get_queue_size("default", False, False) == 0
+        assert await driver.get_queue_size("default", True, False) == 5
+
+        await driver._process_delayed_tasks("default")
+        assert await driver.get_queue_size("default", False, False) == 1
+        assert await driver.get_queue_size("default", True, False) == 5
+
+    @mark.asyncio
+    async def test_inline_poll_delivers_message_that_becomes_due(
+        self, rabbitmq_driver: RabbitMQDriver
+    ) -> None:
+        queue = "default"
+        await rabbitmq_driver.enqueue(queue, b"delayed", delay_seconds=1)
+
+        delivery = await rabbitmq_driver.dequeue(queue, poll_seconds=3)
+
+        assert delivery == b"delayed"
+        await rabbitmq_driver.ack(queue, delivery)
+
+    @mark.asyncio
+    async def test_purge_removes_delayed_messages_created_by_another_client(
+        self, rabbitmq_driver: RabbitMQDriver
+    ) -> None:
+        producer = rabbitmq_driver
+        purger = RabbitMQDriver(url=producer.url, exchange_name=producer.exchange_name)
+        try:
+            await producer.enqueue("default", b"delayed", delay_seconds=60)
+            await purger.purge_queue("default")
+
+            assert (
+                await producer.get_queue_size(
+                    "default", include_delayed=True, include_in_flight=False
+                )
+                == 0
+            )
+        finally:
+            await purger.disconnect()
+
+    @mark.asyncio
+    async def test_worker_discovers_delayed_queue_created_by_another_client(
+        self, rabbitmq_driver: RabbitMQDriver
+    ) -> None:
+        producer = rabbitmq_driver
+        consumer = RabbitMQDriver(
+            url=producer.url, exchange_name=producer.exchange_name, delayed_task_interval=0.05
+        )
+        try:
+            await consumer.connect()
+            consumer.start_delayed_processor("default")
+            await producer.enqueue("default", b"delayed", delay_seconds=1)
+
+            delivered = await consumer.dequeue("default", poll_seconds=4)
+            assert delivered == b"delayed"
+            await consumer.ack("default", delivered)
+        finally:
+            await consumer.disconnect()
 
     @mark.asyncio
     async def test_driver_initialization(self, rabbitmq_driver: RabbitMQDriver) -> None:
@@ -215,7 +295,7 @@ class TestRabbitMQDriverWithRealRabbitMQ:
 
     @mark.asyncio
     async def test_enqueue_delayed_task(self, rabbitmq_driver: RabbitMQDriver) -> None:
-        """Delayed task should be added to delayed queue with TTL."""
+        """A delayed task goes into the delayed queue with a ready timestamp."""
         # Arrange
         task_data = b"delayed_task"
         delay_seconds = 5
@@ -332,6 +412,30 @@ class TestRabbitMQDriverWithRealRabbitMQ:
         # Assert - task should not be in queue
         result = await rabbitmq_driver.dequeue("default", poll_seconds=0)
         assert result is None
+
+    @mark.asyncio
+    async def test_worker_requeues_delivery_when_history_publish_fails(
+        self, rabbitmq_driver: RabbitMQDriver
+    ) -> None:
+        driver = rabbitmq_driver
+        driver.keep_completed_tasks = True
+        await driver.enqueue("default", b"task")
+        receipt = await driver.dequeue("default")
+        channel = driver.channel
+        exchange = driver._delayed_exchange
+        assert receipt is not None and channel is not None and exchange is not None
+
+        with patch.object(
+            type(exchange), "publish", side_effect=RuntimeError("history unavailable")
+        ):
+            await Worker(queue_driver=driver)._ack("default", receipt, "test-task")
+
+        assert driver._receipt_handles.get("default", receipt) is None
+        redelivery = await driver.dequeue("default", poll_seconds=1)
+        assert redelivery is not None and redelivery == receipt and redelivery is not receipt
+        assert driver.channel is channel and not channel.is_closed
+        driver.keep_completed_tasks = False
+        await driver.ack("default", redelivery)
 
     @mark.asyncio
     async def test_nack_requeues_task(self, rabbitmq_driver: RabbitMQDriver) -> None:

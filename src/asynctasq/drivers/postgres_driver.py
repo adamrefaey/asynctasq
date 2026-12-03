@@ -46,6 +46,9 @@ class PostgresDriver(BaseDriver):
     keep_completed_tasks: bool = False
     warmup_connections: int = 0
     pool: Pool | None = field(default=None, init=False, repr=False)
+    _connection_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
+    )
     _receipt_handles: DeliveryReceipts[tuple[int, datetime]] = field(
         default_factory=DeliveryReceipts, init=False, repr=False
     )
@@ -57,16 +60,17 @@ class PostgresDriver(BaseDriver):
 
     async def connect(self) -> None:
         """Initialize asyncpg connection pool with configurable size."""
-        if self.pool is None:
-            self.pool = await create_pool(
-                min_size=self.min_pool_size,
-                max_size=self.max_pool_size,
-                **postgres_connection_kwargs(self.dsn),
-            )
+        async with self._connection_lock:
+            if self.pool is None:
+                self.pool = await create_pool(
+                    min_size=self.min_pool_size,
+                    max_size=self.max_pool_size,
+                    **postgres_connection_kwargs(self.dsn),
+                )
 
-            # Pre-establish connections to avoid cold-start latency
-            if self.warmup_connections > 0:
-                await self._warmup_connection_pool(self.warmup_connections)
+                # Pre-establish connections to avoid cold-start latency
+                if self.warmup_connections > 0:
+                    await self._warmup_connection_pool(self.warmup_connections)
 
     async def _warmup_connection_pool(self, n: int) -> None:
         """Pre-establish N connections to avoid cold-start latency (~4-5ms per connection).
@@ -86,10 +90,11 @@ class PostgresDriver(BaseDriver):
 
     async def disconnect(self) -> None:
         """Close connection pool and cleanup."""
-        if self.pool:
-            await self.pool.close()
-            self.pool = None
-        self._receipt_handles.clear()
+        async with self._connection_lock:
+            pool, self.pool = self.pool, None
+            self._receipt_handles.clear()
+            if pool is not None:
+                await pool.close()
 
     async def init_schema(self) -> None:
         """Initialize database schema for queue and dead-letter tables.
@@ -471,28 +476,24 @@ class PostgresDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        depth_q = f"SELECT COUNT(*) FROM {self.queue_table} WHERE queue_name=$1 AND status='pending' AND available_at <= NOW() AND (locked_until IS NULL OR locked_until < NOW())"
-        processing_q = (
-            f"SELECT COUNT(*) FROM {self.queue_table} WHERE queue_name=$1 AND status='processing'"
+        row = await self.pool.fetchrow(
+            f"""
+            SELECT COUNT(*) FILTER (WHERE status = 'pending' AND available_at <= NOW()
+                        AND (locked_until IS NULL OR locked_until < NOW())) AS depth,
+                   COUNT(*) FILTER (WHERE status = 'processing') AS processing,
+                   (SELECT COUNT(*) FROM {self.dead_letter_table} WHERE queue_name = $1) AS failed
+            FROM {self.queue_table}
+            WHERE queue_name = $1
+            """,
+            queue,
         )
-        failed_q = f"SELECT COUNT(*) FROM {self.dead_letter_table} WHERE queue_name=$1"
-
-        async with self.pool.acquire() as conn:
-            depth_row = await conn.fetchrow(depth_q, queue)
-            depth = int(depth_row["count"]) if depth_row else 0
-
-            proc_row = await conn.fetchrow(processing_q, queue)
-            processing = int(proc_row["count"]) if proc_row else 0
-
-            failed_row = await conn.fetchrow(failed_q, queue)
-            failed_total = int(failed_row["count"]) if failed_row else 0
-
+        assert row is not None
         return {
             "name": queue,
-            "depth": depth,
-            "processing": processing,
+            "depth": row["depth"],
+            "processing": row["processing"],
             "completed_total": 0,
-            "failed_total": failed_total,
+            "failed_total": row["failed"],
             "avg_duration_ms": None,
             "throughput_per_minute": None,
         }
@@ -514,27 +515,15 @@ class PostgresDriver(BaseDriver):
             await self.connect()
             assert self.pool is not None
 
-        pending_q = f"SELECT COUNT(*) FROM {self.queue_table} WHERE status='pending'"
-        processing_q = f"SELECT COUNT(*) FROM {self.queue_table} WHERE status='processing'"
-        failed_q = f"SELECT COUNT(*) FROM {self.dead_letter_table}"
-        total_q = f"SELECT COUNT(*) FROM {self.queue_table}"
-
-        async with self.pool.acquire() as conn:
-            pending_row = await conn.fetchrow(pending_q)
-            pending = pending_row["count"] if pending_row else 0
-            proc_row = await conn.fetchrow(processing_q)
-            processing = proc_row["count"] if proc_row else 0
-            failed_row = await conn.fetchrow(failed_q)
-            failed = failed_row["count"] if failed_row else 0
-            total_row = await conn.fetchrow(total_q)
-            total = total_row["count"] if total_row else 0
-
-        return {
-            "pending": int(pending),
-            "running": int(processing),
-            "failed": int(failed),
-            "total": int(total),
-        }
+        row = await self.pool.fetchrow(f"""
+            SELECT COUNT(*) FILTER (WHERE status = 'pending') AS pending,
+                   COUNT(*) FILTER (WHERE status = 'processing') AS running,
+                   (SELECT COUNT(*) FROM {self.dead_letter_table}) AS failed,
+                   COUNT(*) AS total
+            FROM {self.queue_table}
+        """)
+        assert row is not None
+        return dict(row)
 
     async def get_running_tasks(self, limit: int = 50, offset: int = 0) -> list[tuple[bytes, str]]:
         """Return raw task bytes for tasks currently processing.

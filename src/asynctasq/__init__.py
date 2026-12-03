@@ -4,6 +4,7 @@ import asyncio
 import importlib.metadata
 import logging
 from typing import Any
+from weakref import WeakSet
 
 try:
     __version__ = importlib.metadata.version("asynctasq")
@@ -88,73 +89,31 @@ from asynctasq.utils.loop import run
 
 logger = logging.getLogger(__name__)
 
-# Track whether we've registered cleanup hooks
-_cleanup_registered = False
+_cleanup_registered_loops: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
 
 
-def _register_cleanup_hooks() -> None:
-    """Register cleanup hooks for the current event loop.
-
-    This function intelligently detects the event loop context and registers
-    appropriate cleanup hooks:
-    - For running event loops: Attaches cleanup to loop.close()
-    - For non-running contexts: Defers registration until first async call
-
-    This is called automatically by init() but can be called manually if needed.
-    """
-    global _cleanup_registered
-
-    if _cleanup_registered:
-        logger.debug("Cleanup hooks already registered")
-        return
-
+def _register_cleanup_hooks(loop: asyncio.AbstractEventLoop | None = None) -> None:
+    """Register cleanup once for the current running event loop."""
     try:
-        # Try to get the running event loop
-        loop = asyncio.get_running_loop()
+        if loop is None:
+            loop = asyncio.get_running_loop()
+        if loop in _cleanup_registered_loops:
+            return
 
-        # We have a running loop - register cleanup hook to run when loop closes
         from asynctasq.utils.cleanup_hooks import register
 
-        async def async_cleanup():
-            """Async cleanup wrapper."""
-            await cleanup()
-
-        register(async_cleanup, loop=loop)
-        logger.debug(f"Registered cleanup hook for running event loop {id(loop)}")
-        _cleanup_registered = True
+        register(cleanup, loop=loop)
+        _cleanup_registered_loops.add(loop)
     except RuntimeError:
-        # No running loop yet - will register when first async function is called
-        # This is handled by ensure_cleanup_registered() below
-        logger.debug("No running event loop - cleanup will be registered on first async call")
-    except Exception as e:
-        logger.debug(f"Could not register cleanup hooks: {e}")
-        _cleanup_registered = True
-
-
-async def ensure_cleanup_registered():
-    """Ensure cleanup hooks are registered for the current running loop.
-
-    This is called automatically when AsyncTasQ is used in async context
-    to ensure cleanup hooks are attached to the event loop.
-    """
-    global _cleanup_registered
-
-    if _cleanup_registered:
+        # The first async dispatch will register cleanup in its loop.
         return
+    except Exception:
+        logger.debug("Could not register cleanup hooks", exc_info=True)
 
-    try:
-        loop = asyncio.get_running_loop()
-        from asynctasq.utils.cleanup_hooks import register
 
-        async def async_cleanup():
-            """Async cleanup wrapper."""
-            await cleanup()
-
-        register(async_cleanup, loop=loop)
-        logger.debug(f"Registered cleanup hook for running event loop {id(loop)}")
-        _cleanup_registered = True
-    except Exception as e:
-        logger.debug(f"Could not register cleanup hooks: {e}")
+async def ensure_cleanup_registered() -> None:
+    """Attach cleanup when the application first dispatches from an event loop."""
+    _register_cleanup_hooks()
 
 
 def init(
@@ -176,7 +135,7 @@ def init(
     event loop (asyncio, uvloop, or custom):
     - If called from within a running event loop, cleanup is attached to
       that loop's close() method
-    - If called outside an event loop, atexit handlers are registered
+    - If called outside an event loop, the first dispatch registers cleanup in its loop
 
     Args:
         config_overrides: Optional dictionary of configuration overrides.

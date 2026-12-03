@@ -282,7 +282,7 @@ asyncio.run(main())
 
 ### Automatic Cleanup
 
-AsyncTasQ automatically handles cleanup in all contexts:
+AsyncTasQ registers cleanup with the event loop it uses.
 
 1. **Running event loops** (FastAPI, Jupyter, etc.):
    - Cleanup hook is attached to `loop.close()`
@@ -290,9 +290,11 @@ AsyncTasQ automatically handles cleanup in all contexts:
 
 2. **Script contexts** (`asyncio.run()`, `uvloop.run()`, etc.):
    - Cleanup runs as part of loop shutdown via the patched `loop.close()` method
-   - No separate atexit handler needed - cleanup is guaranteed when the loop closes
+   - Buffered monitoring events get a bounded flush during orderly shutdown
 
 ### Manual Cleanup
+
+Cleanup releases the current event loop's cached dispatchers and Redis event clients. Use a separate driver or dispatcher for each active loop. When you construct a dispatcher directly, you own its primary driver and AsyncTasQ closes any driver overrides it creates. A cached dispatcher and a worker can share a driver on the same loop. The last one to release it closes the connection.
 
 You can also manually trigger cleanup if needed:
 
@@ -310,12 +312,7 @@ await shutdown()
 
 ### What Gets Cleaned Up
 
-The cleanup process handles:
-- **Driver connections** - Properly closes Redis/PostgreSQL/MySQL/RabbitMQ/SQS connections
-- **Connection pools** - Drains and closes connection pools
-- **SQLAlchemy engines** - Disposes of user-supplied async engines
-- **Process pools** - Shuts down process pools for `AsyncProcessTask` and `SyncProcessTask`
-- **Event registries** - Cleans up event emitters
+`cleanup()` flushes pending monitoring events and closes the loop's dispatcher connections and pools. Worker shutdown also drains tasks and closes its process pools. When you use `asynctasq.run()`, the runner also disposes a configured SQLAlchemy async engine.
 
 ## Event Loop Detection
 
@@ -330,7 +327,7 @@ try:
     register_cleanup_hook(loop)  # Patches loop.close()
 except RuntimeError:
     # No running loop - cleanup will be registered when first async call happens
-    # via ensure_cleanup_registered() in dispatchers
+    # when a dispatcher is used
     pass
 ```
 

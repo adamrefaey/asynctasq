@@ -1082,6 +1082,19 @@ class TestMySQLDriverWithRealMySQL:
         assert result is False
 
     @mark.asyncio
+    async def test_delete_task_is_committed(self, mysql_driver: MySQLDriver) -> None:
+        await mysql_driver.enqueue("default", b"deletion")
+        assert mysql_driver.pool is not None
+        async with mysql_driver.pool.acquire() as conn, conn.cursor() as cursor:
+            await cursor.execute(
+                f"SELECT id FROM {TEST_QUEUE_TABLE} WHERE queue_name = %s", ("default",)
+            )
+            (row_id,) = await cursor.fetchone()
+
+        assert await mysql_driver.delete_task(str(row_id))
+        assert await mysql_driver.get_task_by_id(str(row_id)) is None
+
+    @mark.asyncio
     async def test_delete_task_not_found(self, mysql_driver: MySQLDriver) -> None:
         """Test delete_task returns False when task not found."""
         result = await mysql_driver.delete_task("99999")

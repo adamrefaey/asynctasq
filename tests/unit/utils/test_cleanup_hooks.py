@@ -3,6 +3,7 @@
 import asyncio
 import gc
 from unittest.mock import AsyncMock, MagicMock, patch
+from weakref import ref
 
 import pytest
 
@@ -202,13 +203,9 @@ class TestRegisterFunction:
         """Test register with no loop available logs warning."""
         callback = MagicMock()
 
-        # Mock the event loop policy to raise RuntimeError
-        mock_policy = MagicMock()
-        mock_policy.get_event_loop.side_effect = RuntimeError()
-
         with (
             patch("asyncio.get_running_loop", side_effect=RuntimeError()),
-            patch("asyncio.get_event_loop_policy", return_value=mock_policy),
+            patch("asyncio.get_event_loop", side_effect=RuntimeError()),
             patch("asynctasq.utils.cleanup_hooks.logger") as mock_logger,
         ):
             register(callback)
@@ -289,7 +286,7 @@ class TestGetRegistryEntry:
             patch("asynctasq.utils.cleanup_hooks._registry") as mock_registry,
         ):
             mock_entry = MagicMock()
-            mock_registry.get.return_value = mock_entry
+            mock_registry.get.return_value = ref(mock_entry)
 
             result = _get_registry_entry()
 
@@ -309,7 +306,7 @@ class TestGetRegistryEntry:
 
         with patch("asynctasq.utils.cleanup_hooks._registry") as mock_registry:
             mock_entry = MagicMock()
-            mock_registry.get.return_value = mock_entry
+            mock_registry.get.return_value = ref(mock_entry)
 
             result = _get_registry_entry(mock_loop)
 
@@ -374,18 +371,17 @@ class TestCleanupHooksIntegration:
             # Clean up
             asyncio.set_event_loop(None)
 
-    def test_weak_references_cleanup_on_loop_deletion(self):
-        """Test that registry entries are cleaned up when loops are deleted."""
-        # Create a loop
+    def test_close_runs_cleanup_once_and_releases_loop(self):
         loop = asyncio.new_event_loop()
-
-        # Register something
+        loop_ref = ref(loop)
         callback = MagicMock()
-        register(callback, loop=loop)
 
-        # Delete the loop
+        register(callback, loop=loop)
+        loop.close()
+        loop.close()
+
+        callback.assert_called_once()
+        assert _get_registry_entry(loop) is None
         del loop
         gc.collect()
-
-        # Registry should be empty (WeakKeyDictionary behavior)
-        # This is hard to test directly, but we can check that no exceptions occur
+        assert loop_ref() is None

@@ -25,8 +25,11 @@ Best Practices Applied (2025):
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 import logging
 import multiprocessing
@@ -47,6 +50,7 @@ class PoolStats(TypedDict):
     status: Literal["initialized", "not_initialized"]
     pool_size: int
     max_tasks_per_child: int
+    recycling_enabled: bool
 
 
 ProcessPoolStats = dict[Literal["sync", "async"], PoolStats]
@@ -64,6 +68,15 @@ _fallback_lock = threading.Lock()
 # Default max_tasks_per_child to prevent memory leaks (Python 3.11+ feature)
 # Research shows 100-1000 is optimal for most workloads to balance overhead vs memory safety
 DEFAULT_MAX_TASKS_PER_CHILD: Final = 100
+
+
+def _recycle_limit(requested: int) -> int | None:
+    # CPython gh-115634 can hang pending work when a child reaches its recycle limit.
+    version = sys.version_info[:3]
+    affected = version < (3, 13, 15) or ((3, 14, 0) <= version < (3, 14, 7))
+    if requested > 1 and affected:
+        return None
+    return requested
 
 
 def _get_safe_mp_context() -> multiprocessing.context.BaseContext:
@@ -284,7 +297,6 @@ class ProcessPoolManager:
     _sync_pool: ProcessPoolExecutor | None = field(default=None, init=False)
     _async_pool: ProcessPoolExecutor | None = field(default=None, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
-    _initialized: bool = field(default=False, init=False)
 
     async def __aenter__(self) -> Self:
         """Enter async context manager (initializes pools)."""
@@ -301,203 +313,99 @@ class ProcessPoolManager:
         await self.shutdown()
 
     async def initialize(self) -> None:
-        """Initialize both sync and async pools (idempotent)."""
+        """Ensure both pools exist, keeping any pool already in use."""
         with self._lock:
-            if self._initialized:
-                logger.warning("Process pools already initialized, skipping initialization")
-                return
-
-            logger.info(
-                "Initializing process pools",
-                extra={
-                    "sync_workers": self.sync_max_workers or self._get_cpu_count(),
-                    "async_workers": self.async_max_workers or self._get_cpu_count(),
-                    "sync_max_tasks_per_child": self.sync_max_tasks_per_child,
-                    "async_max_tasks_per_child": self.async_max_tasks_per_child,
-                },
-            )
-
-            self._sync_pool = self._create_pool(
-                pool_type="sync",
-                max_workers=self.sync_max_workers,
-                max_tasks_per_child=self.sync_max_tasks_per_child or DEFAULT_MAX_TASKS_PER_CHILD,
-                mp_context=self.mp_context,
-                initializer=_setup_subprocess_io,
-                initargs=(),
-            )
-
-            self._async_pool = self._create_pool(
-                pool_type="async",
-                max_workers=self.async_max_workers,
-                max_tasks_per_child=self.async_max_tasks_per_child or DEFAULT_MAX_TASKS_PER_CHILD,
-                mp_context=self.mp_context,
-                initializer=init_warm_event_loop,
-                initargs=(),
-            )
-
-            self._initialized = True
-            logger.info("Process pools initialized successfully")
+            self._sync_pool = self._sync_pool or self._create_pool("sync")
+            self._async_pool = self._async_pool or self._create_pool("async")
 
     def get_sync_pool(self) -> ProcessPoolExecutor:
-        """Get sync process pool (auto-initializes if needed).
-
-        Returns:
-            Sync ProcessPoolExecutor
-
-        Raises:
-            RuntimeError: If pool initialization fails
-        """
+        """Return the sync process pool, creating it on first use."""
         with self._lock:
             if self._sync_pool is None:
-                logger.warning("Auto-initializing sync pool (prefer explicit initialize())")
-                self._sync_pool = self._create_pool(
-                    pool_type="sync",
-                    max_workers=self.sync_max_workers,
-                    max_tasks_per_child=self.sync_max_tasks_per_child
-                    or DEFAULT_MAX_TASKS_PER_CHILD,
-                    mp_context=self.mp_context,
-                    initializer=_setup_subprocess_io,
-                    initargs=(),
-                )
-                self._initialized = True
+                self._sync_pool = self._create_pool("sync")
             return self._sync_pool
 
     def get_async_pool(self) -> ProcessPoolExecutor:
-        """Get async process pool (auto-initializes if needed).
-
-        Returns:
-            Async ProcessPoolExecutor with warm event loop
-
-        Raises:
-            RuntimeError: If pool initialization fails
-        """
+        """Return the process pool with warm event loops."""
         with self._lock:
             if self._async_pool is None:
-                logger.warning("Auto-initializing async pool (prefer explicit initialize())")
-                self._async_pool = self._create_pool(
-                    pool_type="async",
-                    max_workers=self.async_max_workers,
-                    max_tasks_per_child=self.async_max_tasks_per_child
-                    or DEFAULT_MAX_TASKS_PER_CHILD,
-                    mp_context=self.mp_context,
-                    initializer=init_warm_event_loop,
-                    initargs=(),
-                )
-                self._initialized = True
+                self._async_pool = self._create_pool("async")
             return self._async_pool
 
-    def _create_pool(
-        self,
-        pool_type: Literal["sync", "async"],
-        max_workers: int | None,
-        max_tasks_per_child: int,
-        mp_context: multiprocessing.context.BaseContext | None,
-        initializer: Callable[..., Any] | None,
-        initargs: tuple[Any, ...],
-    ) -> ProcessPoolExecutor:
-        """Create process pool with given configuration.
+    def discard_broken_pool(self, pool: ProcessPoolExecutor) -> None:
+        """Retire a failed executor so subsequent tasks use a fresh pool."""
+        with self._lock:
+            if self._sync_pool is pool:
+                self._sync_pool = None
+            elif self._async_pool is pool:
+                self._async_pool = None
+            else:
+                return
+        pool.shutdown(wait=False, cancel_futures=True)
 
-        Args:
-            pool_type: "sync" or "async"
-            max_workers: Max workers (None = CPU count)
-            max_tasks_per_child: Tasks per worker before restart
-            mp_context: Multiprocessing context (defaults to safe 'spawn')
-            initializer: Callable to run on worker startup
-            initargs: Arguments for initializer
+    def _create_pool(self, pool_type: Literal["sync", "async"]) -> ProcessPoolExecutor:
+        if pool_type == "sync":
+            max_workers = self.sync_max_workers
+            max_tasks_per_child = self.sync_max_tasks_per_child
+            initializer = _setup_subprocess_io
+        else:
+            max_workers = self.async_max_workers
+            max_tasks_per_child = self.async_max_tasks_per_child
+            initializer = init_warm_event_loop
 
-        Returns:
-            Configured ProcessPoolExecutor
+        worker_count = max_workers if max_workers is not None else self._get_cpu_count()
+        task_limit = max_tasks_per_child or DEFAULT_MAX_TASKS_PER_CHILD
+        context = self.mp_context if self.mp_context is not None else _get_safe_mp_context()
+        recycle_limit = _recycle_limit(task_limit)
+        if recycle_limit is None:
+            logger.warning(
+                "Process recycling is disabled on this Python version (CPython gh-115634)"
+            )
 
-        Raises:
-            ValueError: If max_workers is <= 0
-            TypeError: If max_workers is not an integer
-
-        Best Practice:
-            Uses 'spawn' context by default for safety. While slower than 'fork',
-            it prevents deadlocks from inherited locks and corruption from shared state.
-        """
-        # Determine actual max_workers (None defaults to CPU count)
-        actual_max_workers = max_workers if max_workers is not None else self._get_cpu_count()
-
-        # Use safe 'spawn' context by default
-        # This prevents fork-related issues: deadlocks, corruption, crashes
-        actual_mp_context = mp_context if mp_context is not None else _get_safe_mp_context()
-
-        # Validation happens in ProcessPoolExecutor constructor
-        # It will raise ValueError if max_workers <= 0 or TypeError if not int
-
+        pool = ProcessPoolExecutor(
+            max_workers=worker_count,
+            max_tasks_per_child=recycle_limit,
+            mp_context=context,
+            initializer=initializer,
+        )
         logger.info(
-            f"{pool_type.capitalize()} process pool created",
+            "%s process pool created",
+            pool_type.capitalize(),
             extra={
-                "pool_size": actual_max_workers,
-                "max_tasks_per_child": max_tasks_per_child,
+                "pool_size": worker_count,
+                "max_tasks_per_child": recycle_limit,
                 "pool_type": pool_type,
-                "mp_context": actual_mp_context._name,  # type: ignore[attr-defined]
+                "mp_context": context.get_start_method(),
             },
         )
-
-        return ProcessPoolExecutor(
-            max_workers=actual_max_workers,
-            max_tasks_per_child=max_tasks_per_child,
-            mp_context=actual_mp_context,
-            initializer=initializer,
-            initargs=initargs,
-        )
+        return pool
 
     def _get_cpu_count(self) -> int:
         """Get CPU count with fallback."""
         return getattr(os, "process_cpu_count", os.cpu_count)() or 4
 
     async def shutdown(self, wait: bool = True, cancel_futures: bool = False) -> None:
-        """Shutdown both pools and free resources (thread-safe).
-
-        Args:
-            wait: Wait for pending tasks to complete
-            cancel_futures: Cancel pending futures (Python 3.9+)
-
-        Note:
-            Subprocess workers are configured to handle SIGINT silently,
-            so shutdown is clean even if workers are interrupted.
-        """
-        errors: list[Exception] = []
-
+        """Detach both pools before joining them outside the event loop."""
         with self._lock:
-            if self._sync_pool is not None:
-                logger.info(
-                    "Shutting down sync process pool",
-                    extra={"wait": wait, "cancel_futures": cancel_futures},
-                )
+            pools = tuple(pool for pool in (self._sync_pool, self._async_pool) if pool is not None)
+            self._sync_pool = self._async_pool = None
+        if not pools:
+            return
+
+        def close_pools() -> None:
+            errors: list[Exception] = []
+            for pool in pools:
                 try:
-                    self._sync_pool.shutdown(wait=wait, cancel_futures=cancel_futures)
-                except Exception as e:
-                    logger.exception("Error during sync process pool shutdown")
-                    errors.append(e)
-                finally:
-                    self._sync_pool = None
-                    logger.info("Sync process pool reference cleared")
-
-            if self._async_pool is not None:
-                logger.info(
-                    "Shutting down async process pool",
-                    extra={"wait": wait, "cancel_futures": cancel_futures},
-                )
-                try:
-                    self._async_pool.shutdown(wait=wait, cancel_futures=cancel_futures)
-                except Exception as e:
-                    logger.exception("Error during async process pool shutdown")
-                    errors.append(e)
-                finally:
-                    self._async_pool = None
-                    logger.info("Async process pool reference cleared")
-
-            self._initialized = False
-
-            # Raise collected errors if any occurred
+                    pool.shutdown(wait=wait, cancel_futures=cancel_futures)
+                except Exception as error:
+                    logger.exception("Error during process pool shutdown")
+                    errors.append(error)
+            if len(errors) == 1:
+                raise errors[0]
             if errors:
-                if len(errors) == 1:
-                    raise errors[0]
-                # Python 3.11+ ExceptionGroup for multiple errors
                 raise ExceptionGroup("Multiple errors during pool shutdown", errors)
+
+        await asyncio.shield(asyncio.to_thread(close_pools))
 
     def is_initialized(self) -> bool:
         """Check if pools are initialized.
@@ -534,26 +442,53 @@ class ProcessPoolManager:
                 "initialized" if self._async_pool is not None else "not_initialized"
             )
 
+            sync_limit = self.sync_max_tasks_per_child or DEFAULT_MAX_TASKS_PER_CHILD
+            async_limit = self.async_max_tasks_per_child or DEFAULT_MAX_TASKS_PER_CHILD
+
             return {
                 "sync": PoolStats(
                     status=sync_status,
                     pool_size=sync_pool_size,
-                    max_tasks_per_child=self.sync_max_tasks_per_child
-                    or DEFAULT_MAX_TASKS_PER_CHILD,
+                    max_tasks_per_child=sync_limit,
+                    recycling_enabled=_recycle_limit(sync_limit) is not None,
                 ),
                 "async": PoolStats(
                     status=async_status,
                     pool_size=async_pool_size,
-                    max_tasks_per_child=self.async_max_tasks_per_child
-                    or DEFAULT_MAX_TASKS_PER_CHILD,
+                    max_tasks_per_child=async_limit,
+                    recycling_enabled=_recycle_limit(async_limit) is not None,
                 ),
             }
+
+
+async def run_in_process_pool(
+    manager: ProcessPoolManager,
+    pool: ProcessPoolExecutor,
+    function: Callable[..., Any],
+    *args: Any,
+) -> Any:
+    try:
+        return await asyncio.get_running_loop().run_in_executor(pool, function, *args)
+    except BrokenProcessPool:
+        manager.discard_broken_pool(pool)
+        raise
 
 
 # Process-local default instance for convenience
 # Note: In multiprocessing, each process gets its own copy of this global
 _default_manager: ProcessPoolManager | None = None
 _default_manager_lock = threading.Lock()
+_local_manager: ContextVar[ProcessPoolManager | None] = ContextVar("process_pool", default=None)
+
+
+@contextmanager
+def use_process_pool(manager: ProcessPoolManager) -> Iterator[None]:
+    """Select the worker's pool for the lifetime of its asyncio tasks."""
+    token = _local_manager.set(manager)
+    try:
+        yield
+    finally:
+        _local_manager.reset(token)
 
 
 def get_default_manager() -> ProcessPoolManager:
@@ -570,6 +505,8 @@ def get_default_manager() -> ProcessPoolManager:
         Default ProcessPoolManager instance for this process
     """
     global _default_manager
+    if (manager := _local_manager.get()) is not None:
+        return manager
     with _default_manager_lock:
         if _default_manager is None:
             _default_manager = ProcessPoolManager()

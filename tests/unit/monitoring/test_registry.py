@@ -1,7 +1,8 @@
 """Tests for EventRegistry."""
 
+import asyncio
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pytest import main, mark
 
@@ -77,6 +78,66 @@ class TestEventRegistry:
 
         # Reset config
         Config.set()
+
+    @mark.asyncio
+    async def test_burst_buffers_at_most_1024_events_and_drains_in_order(self) -> None:
+        emitter = LoggingEventEmitter()
+        emitter.emit = AsyncMock()
+        loop = asyncio.get_running_loop()
+        events = [
+            TaskEvent(
+                event_type=EventType.TASK_STARTED,
+                task_id=str(index),
+                task_name="TestTask",
+                queue="default",
+                worker_id="worker-1",
+            )
+            for index in range(1500)
+        ]
+        with (
+            patch.object(EventRegistry, "_disabled", False),
+            patch.object(EventRegistry, "_emitters", {emitter}),
+        ):
+            previous = len(asyncio.all_tasks())
+            for event in events:
+                EventRegistry.emit_nowait(event)
+
+            assert len(asyncio.all_tasks()) == previous + 1
+            await EventRegistry.flush()
+            await asyncio.sleep(0)
+
+        assert [call.args[0] for call in emitter.emit.await_args_list] == events[:1024]
+        assert loop not in EventRegistry._batches
+
+    def test_asyncio_run_flushes_event_cancelled_before_loop_close(self) -> None:
+        from asynctasq import _register_cleanup_hooks
+
+        delivered = []
+        event = TaskEvent(
+            event_type=EventType.TASK_ENQUEUED,
+            task_id="final",
+            task_name="TestTask",
+            queue="default",
+            worker_id="dispatcher",
+        )
+        emitter = LoggingEventEmitter()
+
+        async def record(value: TaskEvent) -> None:
+            await asyncio.sleep(0.01)
+            await asyncio.get_running_loop().run_in_executor(None, delivered.append, value)
+
+        async def enqueue() -> None:
+            _register_cleanup_hooks()
+            EventRegistry.emit_nowait(event)
+
+        with (
+            patch.object(emitter, "emit", side_effect=record),
+            patch.object(EventRegistry, "_disabled", False),
+            patch.object(EventRegistry, "_emitters", {emitter}),
+        ):
+            asyncio.run(enqueue())
+
+        assert delivered == [event]
 
     @mark.asyncio
     async def test_emit_handles_emitter_exceptions(self, caplog) -> None:

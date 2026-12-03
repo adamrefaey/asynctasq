@@ -2,12 +2,76 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock
+import asyncio
+from concurrent.futures.process import BrokenProcessPool
+from unittest.mock import MagicMock, patch
 
 import pytest
 from pytest import main
 
-from asynctasq.tasks.infrastructure.process_pool_manager import ProcessPoolManager
+from asynctasq.tasks.infrastructure.process_pool_manager import (
+    ProcessPoolManager,
+    _recycle_limit,
+    run_in_process_pool,
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ((3, 12, 12), None),
+        ((3, 13, 11), None),
+        ((3, 13, 15), 2),
+        ((3, 14, 6), None),
+        ((3, 14, 7), 2),
+        ((3, 15, 0), 2),
+    ],
+)
+def test_process_recycling_uses_fixed_python_versions(
+    version: tuple[int, int, int], expected: int | None
+) -> None:
+    with patch("asynctasq.tasks.infrastructure.process_pool_manager.sys.version_info", version):
+        assert _recycle_limit(2) == expected
+        assert _recycle_limit(1) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_a_broken_executor_is_replaced_for_the_next_submission() -> None:
+    manager = ProcessPoolManager(sync_max_workers=1)
+    broken = manager.get_sync_pool()
+    with patch.object(asyncio.get_running_loop(), "run_in_executor", side_effect=BrokenProcessPool):
+        with pytest.raises(BrokenProcessPool):
+            await run_in_process_pool(manager, broken, abs, -1)
+
+    try:
+        replacement = manager.get_sync_pool()
+        assert replacement is not broken
+        assert await run_in_process_pool(manager, replacement, abs, -1) == 1
+    finally:
+        await manager.shutdown()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["sync", "async"])
+async def test_initialize_fills_both_pools_and_keeps_existing_pools(first: str) -> None:
+    manager = ProcessPoolManager(sync_max_workers=1, async_max_workers=1)
+    get_first = manager.get_sync_pool if first == "sync" else manager.get_async_pool
+    existing = get_first()
+    try:
+        await manager.initialize()
+        assert get_first() is existing
+        assert all(pool["status"] == "initialized" for pool in manager.get_stats().values())
+        sync_pool, async_pool = manager.get_sync_pool(), manager.get_async_pool()
+
+        await manager.initialize()
+
+        assert manager.get_sync_pool() is sync_pool
+        assert manager.get_async_pool() is async_pool
+    finally:
+        await manager.shutdown()
 
 
 @pytest.fixture
