@@ -127,7 +127,7 @@ init({
 **Parameters:**
 - `config` (optional): Configuration dictionary. Values passed here override environment variables and .env settings
 - `event_emitters` (optional): List of additional event emitters to register
-- `tortoise_config` (optional): Tortoise ORM configuration dictionary for automatic initialization when lazy ORM proxies are resolved in workers
+- `tortoise_config` (optional): Tortoise ORM configuration dictionary for initialization during worker startup
 
 **Example with custom event emitters:**
 ```python

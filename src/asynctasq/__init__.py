@@ -166,9 +166,8 @@ def init(
             for monitoring and logging task/worker events
 
         tortoise_config: Optional Tortoise ORM configuration dictionary.
-            When provided, Tortoise will be automatically initialized when
-            lazy ORM proxies are resolved in the worker. This allows tasks
-            to use ORM models without manual initialization.
+            The worker uses it to initialize one Tortoise context before
+            processing tasks and closes its connections after shutdown.
 
             Example:
                 tortoise_config={

@@ -59,7 +59,7 @@ class TestSQSDriverInitialization:
         mock_exit_stack = AsyncMock()
 
         with (
-            patch("asynctasq.drivers.sqs_driver.Session", return_value=mock_session),
+            patch("asynctasq.drivers.sqs_driver.get_session", return_value=mock_session),
             patch("asynctasq.drivers.sqs_driver.AsyncExitStack", return_value=mock_exit_stack),
         ):
             mock_exit_stack.enter_async_context = AsyncMock(return_value=mock_client)
@@ -76,13 +76,18 @@ class TestSQSDriverInitialization:
     async def test_connect_with_endpoint_url(self) -> None:
         """Test connect() with custom endpoint URL."""
         # Arrange
-        driver = SQSDriver(endpoint_url="http://localhost:4566")
+        driver = SQSDriver(
+            region_name="us-west-2",
+            aws_access_key_id="test",
+            aws_secret_access_key="test",
+            endpoint_url="http://localhost:4566",
+        )
         mock_session = MagicMock()
         mock_client = AsyncMock()
         mock_exit_stack = AsyncMock()
 
         with (
-            patch("asynctasq.drivers.sqs_driver.Session", return_value=mock_session),
+            patch("asynctasq.drivers.sqs_driver.get_session", return_value=mock_session),
             patch("asynctasq.drivers.sqs_driver.AsyncExitStack", return_value=mock_exit_stack),
         ):
             mock_exit_stack.enter_async_context = AsyncMock(return_value=mock_client)
@@ -92,6 +97,13 @@ class TestSQSDriverInitialization:
 
             # Assert
             assert driver.client == mock_client
+            mock_session.create_client.assert_called_once_with(
+                "sqs",
+                region_name="us-west-2",
+                endpoint_url="http://localhost:4566",
+                aws_access_key_id="test",
+                aws_secret_access_key="test",
+            )
 
     @mark.asyncio
     async def test_connect_is_idempotent(self) -> None:
@@ -103,7 +115,7 @@ class TestSQSDriverInitialization:
         mock_exit_stack = AsyncMock()
 
         with (
-            patch("asynctasq.drivers.sqs_driver.Session", return_value=mock_session),
+            patch("asynctasq.drivers.sqs_driver.get_session", return_value=mock_session),
             patch("asynctasq.drivers.sqs_driver.AsyncExitStack", return_value=mock_exit_stack),
         ):
             mock_exit_stack.enter_async_context = AsyncMock(return_value=mock_client)

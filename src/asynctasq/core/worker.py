@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from datetime import UTC, datetime
 from importlib import import_module
 import logging
@@ -154,9 +154,16 @@ class Worker:
             self._started = self._running = True
             self._tasks_processed = 0
             self._start_time = datetime.now(UTC)
-            self._active_workers.add(self)
             try:
-                with ExitStack() as resources:
+                async with AsyncExitStack() as resources:
+                    if self._config.tortoise_orm is not None and self.max_tasks != 0:
+                        from asynctasq.serializers.hooks.orm.tortoise import tortoise_worker_context
+
+                        await resources.enter_async_context(
+                            tortoise_worker_context(self._config.tortoise_orm)
+                        )
+                    self._active_workers.add(self)
+                    resources.push_async_callback(self._cleanup)
                     await self.queue_driver.connect()
                     start_delayed_processor = getattr(
                         self.queue_driver, "start_delayed_processor", None
@@ -209,11 +216,8 @@ class Worker:
                         raise
             finally:
                 self._running = False
-                try:
-                    await self._cleanup()
-                finally:
-                    self._active_workers.discard(self)
-                    self._started = False
+                self._active_workers.discard(self)
+                self._started = False
 
     @contextmanager
     def _shutdown_handlers(self, loop: asyncio.AbstractEventLoop, enabled: bool) -> Iterator[None]:
@@ -595,6 +599,7 @@ class Worker:
         """Drain tasks and release this worker's resources."""
         from .dispatcher import _dispatcher_owns_driver
 
+        self._running = False
         logger.info("Waiting for running tasks to complete...")
         try:
             if self._heartbeat_task is not None:
