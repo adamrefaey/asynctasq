@@ -431,21 +431,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! git diff --quiet "$GITHUB_SHA" HEAD -- . ':(exclude).github/*.svg'; then
+          if ! git diff --quiet "$GITHUB_SHA" HEAD -- . \
+            ':(exclude).github/tests.svg' ':(exclude).github/coverage.svg'; then
             echo "The CI run predates changes on main"
             exit 0
           fi
-          cp "$RUNNER_TEMP/badges/tests.svg" "$RUNNER_TEMP/badges/coverage.svg" .github/
-          git add -- .github/tests.svg .github/coverage.svg
-          if git diff --cached --quiet; then
+          badges="$RUNNER_TEMP/badges"
+          if cmp -s "$badges/tests.svg" .github/tests.svg && \
+            cmp -s "$badges/coverage.svg" .github/coverage.svg; then
             exit 0
           fi
-          git -c user.name='github-actions[bot]' \
-              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m "chore: update CI badges"
-          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
-          basic_token="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-          echo "::add-mask::$basic_token"
-          GIT_CONFIG_VALUE_0="Authorization: Basic $basic_token"
-          export GIT_CONFIG_VALUE_0
-          git push origin HEAD:main
+          # GitHub signs the commit and checks that main still points to the inspected HEAD.
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg head "$(git rev-parse HEAD)" \
+            --rawfile tests "$badges/tests.svg" --rawfile coverage "$badges/coverage.svg" '
+              {
+                query: "mutation($input: CreateCommitOnBranchInput!) {
+                  createCommitOnBranch(input: $input) { commit { oid } }
+                }",
+                variables: {input: {
+                  branch: {repositoryNameWithOwner: $repository, branchName: "main"},
+                  expectedHeadOid: $head,
+                  message: {headline: "chore: update CI badges"},
+                  fileChanges: {additions: [
+                    {path: ".github/tests.svg", contents: ($tests | @base64)},
+                    {path: ".github/coverage.svg", contents: ($coverage | @base64)}
+                  ]}
+                }}
+              }
+            ' | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid'
