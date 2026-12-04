@@ -5,11 +5,7 @@ from typing import Any
 
 @dataclass
 class TaskInfo:
-    """
-    Minimal task information returned by drivers.
-    This is a simple dataclass (not Pydantic) to avoid dependencies.
-    The monitor package will convert this to rich Pydantic Task models.
-    """
+    """Minimal task information returned by drivers."""
 
     id: str
     name: str

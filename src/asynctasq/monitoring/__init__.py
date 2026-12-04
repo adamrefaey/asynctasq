@@ -2,7 +2,7 @@
 
 This module provides a comprehensive event system for real-time monitoring
 of task and worker lifecycle events. Events are published to Redis Pub/Sub
-for consumption by the asynctasq-monitor package.
+when the Redis emitter is enabled.
 
 Task Events:
     - task_enqueued: Task added to queue, awaiting execution
@@ -16,9 +16,6 @@ Worker Events:
     - worker_online: Worker started and ready to process tasks
     - worker_heartbeat: Periodic status update (default: every 60s)
     - worker_offline: Worker shutting down gracefully
-
-Architecture:
-    Events flow from workers → Redis Pub/Sub → Monitor → WebSocket → UI
 
 Example:
     >>> emitters = EventRegistry.init()

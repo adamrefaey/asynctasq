@@ -10,7 +10,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from redis.asyncio import Redis
+from redis.asyncio import BlockingConnectionPool, Redis
 from redis.asyncio.client import Pipeline
 from redis.exceptions import AuthenticationError, NoScriptError
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -129,15 +129,21 @@ class RedisDriver(BaseDriver):
         if self.client is not None:
             return
 
-        self.client = Redis.from_url(
+        # Let concurrent commands wait for a connection when the pool is full.
+        pool = BlockingConnectionPool.from_url(
             self.url,
             password=self.password,
             db=self.db,
             decode_responses=False,  # Return bytes, not strings
             max_connections=self.max_connections,
+            timeout=None,
             protocol=3,  # Use RESP3 protocol for better performance
+            # Keep timeouts controlled by the URL across redis-py versions.
+            socket_timeout=None,
+            socket_connect_timeout=None,
             **redis_tls_options(self.url),
         )
+        self.client = Redis.from_pool(pool)
 
         # Warm up connection pool if configured
         # This pre-establishes connections to avoid cold-start latency

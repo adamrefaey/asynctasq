@@ -189,6 +189,8 @@ class TestRedisDriverWithRealRedis:
         [(entry, score)] = await redis_client.zrange(
             "queue:default:delayed", 0, -1, withscores=True
         )
+        assert isinstance(entry, bytes)
+        assert isinstance(score, (int, float))
         assert entry_body(entry) == task_data
 
         # Score should be approximately current_time + delay
@@ -280,6 +282,8 @@ class TestRedisDriverWithRealRedis:
             original = await redis_driver.dequeue(queue)
             assert original == b"task"
             [(lease, score)] = await redis_client.zrange(leases, 0, -1, withscores=True)
+            assert isinstance(lease, bytes)
+            assert isinstance(score, (int, float))
             seconds, micros = await redis_client.time()
             assert 0 < score - (seconds + micros / 1_000_000) <= 3
             await redis_client.zadd(leases, {lease: 0})
@@ -311,9 +315,9 @@ class TestRedisDriverWithRealRedis:
         body = ENTRY_PREFIX + b"test"
         for _ in range(2):
             await redis_driver.enqueue(queue, body, delay_seconds=10)
-        entries = await redis_client.zrange(key, 0, -1)
-        assert len(entries) == 2
-        await redis_client.zadd(key, dict.fromkeys(entries, 0))
+        first_entry, second_entry = await redis_client.zrange(key, 0, -1)
+        assert isinstance(first_entry, bytes) and isinstance(second_entry, bytes)
+        await redis_client.zadd(key, {first_entry: 0, second_entry: 0})
 
         first, second = [await redis_driver.dequeue(queue) for _ in range(2)]
         assert first is not None and second is not None
