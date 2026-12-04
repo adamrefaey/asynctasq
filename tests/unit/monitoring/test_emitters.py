@@ -217,7 +217,12 @@ class TestRedisEventEmitter:
 
             # Should initialize connection
             mock_redis_from_url.assert_called_once_with(
-                "redis://localhost:6379", decode_responses=False
+                "redis://localhost:6379",
+                decode_responses=False,
+                protocol=2,
+                socket_timeout=None,
+                socket_connect_timeout=None,
+                max_connections=2**31,
             )
             assert emitter._clients[asyncio.get_running_loop()] is mock_client
             mock_client.publish.assert_called_once()

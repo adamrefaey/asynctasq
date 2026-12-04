@@ -1,6 +1,6 @@
 [project]
 name = "asynctasq"
-version = "2.0.0"
+version = "2.0.1"
 description = "AsyncTasQ: A modern, async-first, type-safe task queue Python package inspired by Laravel. Native FastAPI integration. Switch between multiple queue backends (Redis, PostgreSQL, MySQL, RabbitMQ, AWS SQS) with one config line. Automatic, smart ORM serialization (SQLAlchemy, Django, Tortoise) using msgpack reduces payloads by 90%+."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -61,7 +61,7 @@ sqlalchemy = ["sqlalchemy>=2.0.22", "greenlet>=3.0.0"]
 django = ["django>=6.1.1", "psycopg2-binary>=2.9.9", "sqlparse>=0.6.0"]
 tortoise = ["tortoise-orm>=1.1.9", "anyio>=4.14.2", "idna>=3.15"]
 fastapi = ["fastapi>=0.165.0", "anyio>=4.14.2", "idna>=3.15"]
-monitor = ["redis[hiredis]>=5.0.1"]                       # Required for real-time monitoring UI
+monitor = ["redis[hiredis]>=5.0.1"]
 
 all = [
     "asynctasq[redis,sqs,postgres,mysql,rabbitmq,sqlalchemy,django,tortoise,fastapi,monitor,fast-loop]",
@@ -77,7 +77,7 @@ asynctasq = "asynctasq.cli.main:main"
 
 
 [build-system]
-requires = ["uv_build>=0.13.10,<0.14"]
+requires = ["uv_build>=0.13.13,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -91,7 +91,7 @@ dev = [
     "pytest>=9.0.3",
     "pytest-asyncio>=1.5.0",
     "pytest-cov>=7.0.0",
-    "ruff>=0.14.10",
+    "ruff>=0.17.6",
     "pre-commit>=4.7.0",
     "pytest-mock>=3.17.0",
     "pytest-timeout>=2.4.0",
@@ -106,6 +106,7 @@ release = ["twine>=6.2.0"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+extend-exclude = ["*.md"]
 
 [tool.ruff.lint]
 select = [

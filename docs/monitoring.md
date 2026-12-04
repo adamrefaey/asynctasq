@@ -17,13 +17,10 @@
   - [Configuration](#configuration)
     - [Configuration Options](#configuration-options)
   - [Consuming Events](#consuming-events)
-    - [Using EventSubscriber](#using-eventsubscriber)
-    - [WebSocket Integration](#websocket-integration)
   - [Queue Statistics](#queue-statistics)
     - [Queue Operations](#queue-operations)
     - [Worker Operations](#worker-operations)
     - [Task Operations](#task-operations)
-  - [Integration with asynctasq-monitor](#integration-with-asynctasq-monitor)
   - [Best Practices](#best-practices)
     - [Production Monitoring](#production-monitoring)
     - [Performance Considerations](#performance-considerations)
@@ -42,7 +39,7 @@ Monitoring in AsyncTasQ consists of two main components:
 1. **Event Streaming**: Real-time events emitted during task and worker lifecycles
 2. **Queue Statistics**: Historical and current metrics about queues, workers, and tasks
 
-Events flow from workers to Redis Pub/Sub, where they can be consumed by monitoring tools like `asynctasq-monitor` for live dashboards.
+When enabled, the Redis emitter publishes events to Redis Pub/Sub.
 
 ## Event System
 
@@ -177,58 +174,7 @@ Configuration group: `events` (type: `EventsConfig`)
 
 ## Consuming Events
 
-### Using EventSubscriber
-
-Consume events directly from Redis Pub/Sub:
-
-```python
-# Note: EventSubscriber is provided by the asynctasq-monitor package
-from asynctasq_monitor import EventSubscriber
-
-async def monitor_events():
-    subscriber = EventSubscriber(redis_url="redis://localhost:6379")
-    await subscriber.connect()
-
-    try:
-        async for event in subscriber.listen():
-            if event.event_type == "task_failed":
-                print(f"❌ Task {event.task_id} failed: {event.error}")
-            elif event.event_type == "task_completed":
-                print(f"✓ Task {event.task_id} completed in {event.duration_ms}ms")
-            elif event.event_type == "worker_heartbeat":
-                print(f"💓 Worker {event.worker_id}: {event.active} active, {event.processed} processed")
-    finally:
-        await subscriber.disconnect()
-```
-
-### WebSocket Integration
-
-Stream events to web clients via WebSocket (requires `asynctasq-monitor` or custom implementation):
-
-```python
-from fastapi import FastAPI, WebSocket
-from asynctasq_monitor import EventSubscriber
-
-app = FastAPI()
-
-@app.websocket("/events")
-async def events_websocket(websocket: WebSocket):
-    await websocket.accept()
-
-    subscriber = EventSubscriber(redis_url="redis://localhost:6379")
-    await subscriber.connect()
-
-    try:
-        async for event in subscriber.listen():
-            await websocket.send_json({
-                "type": event.event_type,
-                "task_id": event.task_id,
-                "task_name": event.task_name,
-                "timestamp": event.timestamp.isoformat()
-            })
-    finally:
-        await subscriber.disconnect()
-```
+Subscribe to the configured Redis Pub/Sub channel (`asynctasq:events` by default). Decode each MessagePack payload with `msgspec.msgpack.decode()`.
 
 ## Queue Statistics
 
@@ -380,21 +326,6 @@ async def manage_tasks(monitoring: MonitoringService):
     # Delete completed tasks
     success = await monitoring.delete_task("completed-task-uuid")
 ```
-
-## Integration with asynctasq-monitor
-
-The `asynctasq-monitor` package provides a complete monitoring dashboard:
-
-```bash
-pip install asynctasq[monitor]
-asynctasq-monitor --redis-url redis://localhost:6379
-```
-
-This starts a web server that:
-- Subscribes to the events channel
-- Stores metrics in a database
-- Provides a real-time dashboard
-- Exposes REST APIs for metrics
 
 ## Best Practices
 

@@ -11,9 +11,9 @@ default_language_version:
 repos:
   # Ruff - fast linter + formatter. We run the fixer first, then the formatter.
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: 5ba58aca0bd5bc7c0e1c0fc45af2e88d6a2bde83  # v0.14.10
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # v0.17.6
     hooks:
-      - id: ruff
+      - id: ruff-check
         args: [--fix]
         types_or: [python, pyi]
       - id: ruff-format
@@ -48,14 +48,14 @@ repos:
   # Validate pyproject.toml schema. In CI without network, consider adding
   # 'validate-pyproject-schema-store[all]' as an additional_dependency here.
   - repo: https://github.com/abravalheri/validate-pyproject
-    rev: 78f5e0f104cfa803d0597eaa924b4de3becd3e3e  # v0.24.1
+    rev: 82d21874c3242e4dc27bb47641c996902ef64eef  # v0.27
     hooks:
       - id: validate-pyproject
         # additional_dependencies: ["validate-pyproject-schema-store[all]"]
 
   # Secrets detection (gitleaks). Use a baseline or CI run to minimize noise.
   - repo: https://github.com/gitleaks/gitleaks
-    rev: 6eaad039603a4de39fddd1cf5f727391efe9974e  # v8.30.0
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # v8.30.1
     hooks:
       - id: gitleaks
         args: ["--redact"]

@@ -116,21 +116,24 @@ class TestRedisDriverInitialization:
         """Test connect creates Redis client with correct parameters."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver(url="redis://test:6379", password="pass", db=2, max_connections=15)
 
-        # Act
-        await driver.connect()
+        with patch("asynctasq.drivers.redis_driver.BlockingConnectionPool") as pool_class:
+            await driver.connect()
 
-        # Assert
-        mock_redis_class.from_url.assert_called_once_with(
+        pool_class.from_url.assert_called_once_with(
             "redis://test:6379",
             password="pass",
             db=2,
             decode_responses=False,
             max_connections=15,
+            timeout=None,
             protocol=3,
+            socket_timeout=None,
+            socket_connect_timeout=None,
         )
+        mock_redis_class.from_pool.assert_called_once_with(pool_class.from_url.return_value)
         assert driver.client == mock_client
 
     @patch("asynctasq.drivers.redis_driver.Redis")
@@ -139,7 +142,7 @@ class TestRedisDriverInitialization:
         """Test multiple connect calls are safe."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
 
         # Act
@@ -150,7 +153,7 @@ class TestRedisDriverInitialization:
 
         # Assert
         assert first_client is second_client
-        mock_redis_class.from_url.assert_called_once()  # Only called once
+        mock_redis_class.from_pool.assert_called_once()  # Only called once
 
     @mark.asyncio
     async def test_disconnect_closes_client(self) -> None:
@@ -205,7 +208,7 @@ class TestRedisDriverEnqueue:
         """Test enqueue immediate task (delay=0) uses LPUSH."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.lpush = AsyncMock(return_value=1)
         driver = RedisDriver()
         await driver.connect()
@@ -222,7 +225,7 @@ class TestRedisDriverEnqueue:
         """Delayed enqueue computes its deadline on the Redis server."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
 
@@ -245,7 +248,7 @@ class TestRedisDriverEnqueue:
         """Test enqueue automatically connects if not connected."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.lpush = AsyncMock(return_value=1)
         driver = RedisDriver()
 
@@ -253,7 +256,7 @@ class TestRedisDriverEnqueue:
         await driver.enqueue("default", b"task_data")
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         mock_client.lpush.assert_called_once()
 
     @patch("asynctasq.drivers.redis_driver.Redis")
@@ -262,7 +265,7 @@ class TestRedisDriverEnqueue:
         """Test enqueue handles awaitable Redis results."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
 
         # Make lpush return a coroutine
         async def lpush_coro(*args: object, **kwargs: object) -> int:
@@ -286,7 +289,7 @@ class TestRedisDriverDequeue:
         client = AsyncMock()
         client.evalsha.side_effect = [NoScriptError("missing"), b"second"]
         client.eval.return_value = b"first"
-        mock_redis_class.from_url.return_value = client
+        mock_redis_class.from_pool.return_value = client
         driver = RedisDriver()
 
         assert await driver.dequeue("default") == b"first"
@@ -300,7 +303,7 @@ class TestRedisDriverDequeue:
     @mark.asyncio
     async def test_dequeue_claims_a_lease(self, mock_redis_class: MagicMock) -> None:
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.evalsha.return_value = b"task_data"
 
         result = await RedisDriver().dequeue("default")
@@ -320,7 +323,7 @@ class TestRedisDriverDequeue:
         """Test dequeue returns None when queue is empty."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.evalsha.return_value = None
         driver = RedisDriver()
         await driver.connect()
@@ -337,7 +340,7 @@ class TestRedisDriverDequeue:
         """Test dequeue automatically connects if not connected."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.evalsha.return_value = None
         driver = RedisDriver()
 
@@ -345,7 +348,7 @@ class TestRedisDriverDequeue:
         await driver.dequeue("default", poll_seconds=0)
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         assert mock_client.evalsha.call_args.args[0] == _script_digest(CLAIM)
 
     @patch("asynctasq.drivers.redis_driver.Redis")
@@ -354,7 +357,7 @@ class TestRedisDriverDequeue:
         self, mock_redis_class: MagicMock
     ) -> None:
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.evalsha.return_value = 2
         driver = RedisDriver()
         await driver.connect()
@@ -378,7 +381,7 @@ class TestRedisDriverDequeue:
         """Test dequeue processes delayed tasks inline when background processor not active."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.evalsha.return_value = None
 
         driver = RedisDriver()
@@ -407,7 +410,7 @@ class TestRedisDriverDequeue:
         """Test dequeue skips inline delayed task processing when background processor is active."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.evalsha.return_value = None
 
         driver = RedisDriver()
@@ -430,7 +433,7 @@ class TestRedisDriverDequeue:
         self, mock_redis_class: MagicMock
     ) -> None:
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.evalsha.return_value = 0
         driver = RedisDriver()
         await driver.connect()
@@ -467,12 +470,12 @@ class TestRedisDriverDequeue:
         options: tuple[str, ...],
     ) -> None:
         client = AsyncMock()
-        mock_redis_class.from_url.return_value = client
+        mock_redis_class.from_pool.return_value = client
         driver = RedisDriver(keep_completed_tasks=keep_completed_tasks)
 
         await getattr(driver, operation)("default", b"task_data")
 
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         client.evalsha.assert_awaited_once_with(ANY, len(keys), *keys, b"task_data", *options)
 
 
@@ -486,7 +489,7 @@ class TestRedisDriverEdgeCases:
         """Test enqueue with negative delay is treated as immediate."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.lpush = AsyncMock(return_value=1)
         driver = RedisDriver()
         await driver.connect()
@@ -504,7 +507,7 @@ class TestRedisDriverEdgeCases:
         """Test get_queue_size returns 0 for empty queue."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.llen = AsyncMock(return_value=0)
         driver = RedisDriver()
         await driver.connect()
@@ -523,7 +526,7 @@ class TestRedisDriverEdgeCases:
         """Test operations work with different queue names."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.lpush = AsyncMock(return_value=1)
         mock_client.evalsha.return_value = b"task"
         driver = RedisDriver()
@@ -554,7 +557,7 @@ class TestRedisDriverInspectionAndManagement:
         mock_client = AsyncMock()
         mock_client.pipeline = MagicMock()
         mock_client.pipeline.return_value.__aenter__.return_value.execute = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.pipeline.return_value.__aenter__.return_value.execute.return_value = [
             4,
             1,
@@ -579,7 +582,7 @@ class TestRedisDriverInspectionAndManagement:
     async def test_get_all_queue_names_scans_keys(self, mock_redis_class: MagicMock) -> None:
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         # Simulate scan returning queue keys in two pages
         mock_client.scan = AsyncMock(
             side_effect=[(1, [b"queue:alpha", b"queue:beta:processing"]), (0, [b"other:key"])]
@@ -600,7 +603,7 @@ class TestRedisDriverInspectionAndManagement:
         mock_client = AsyncMock()
         mock_client.pipeline = MagicMock()
         mock_client.pipeline.return_value.__aenter__.return_value.execute = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         # get_all_queue_names will call scan; stub it to return queues
         driver = RedisDriver()
         await driver.connect()
@@ -633,7 +636,7 @@ class TestRedisDriverInspectionAndManagement:
         # Arrange
         mock_client = AsyncMock()
         mock_client.zcard.return_value = 0
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         # get_all_queue_names returns one queue
         driver = RedisDriver()
         await driver.connect()
@@ -658,7 +661,7 @@ class TestRedisDriverInspectionAndManagement:
         # Arrange
         mock_client = AsyncMock()
         mock_client.zcard.return_value = 0
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
         driver.get_all_queue_names = AsyncMock(return_value=["default"])
@@ -687,7 +690,7 @@ class TestRedisDriverInspectionAndManagement:
         """Redis driver returns None for get_task_by_id - use MonitoringService instead."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
 
@@ -703,7 +706,7 @@ class TestRedisDriverInspectionAndManagement:
         """Redis cannot efficiently retry by task_id, returns False."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
 
@@ -719,7 +722,7 @@ class TestRedisDriverInspectionAndManagement:
         """Redis cannot efficiently delete by task_id, returns False."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
 
@@ -737,7 +740,7 @@ class TestRedisDriverInspectionAndManagement:
         mock_client = AsyncMock()
         mock_client.pipeline = MagicMock()
         mock_client.pipeline.return_value.__aenter__.return_value.execute = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
         raw = b"serialized-task-data"
@@ -763,7 +766,7 @@ class TestRedisDriverInspectionAndManagement:
         mock_client = AsyncMock()
         mock_client.pipeline = MagicMock()
         mock_client.pipeline.return_value.__aenter__.return_value.execute = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
         mock_client.pipeline.return_value.__aenter__.return_value.execute.return_value = [0, 0, 0]
@@ -781,7 +784,7 @@ class TestRedisDriverInspectionAndManagement:
     async def test_get_worker_stats_parses_hashes(self, mock_redis_class: MagicMock) -> None:
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         driver = RedisDriver()
         await driver.connect()
         # Simulate scan returning one worker key
@@ -814,7 +817,7 @@ class TestRedisDriverInspectionAndManagement:
         mock_client = AsyncMock()
         mock_client.pipeline = MagicMock()
         mock_client.pipeline.return_value.__aenter__.return_value.execute = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.pipeline.return_value.__aenter__.return_value.execute.return_value = [
             4,
             1,
@@ -827,7 +830,7 @@ class TestRedisDriverInspectionAndManagement:
         stats = await driver.get_queue_stats("default")
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         assert stats["name"] == "default"
 
     @patch("asynctasq.drivers.redis_driver.Redis")
@@ -836,7 +839,7 @@ class TestRedisDriverInspectionAndManagement:
         """Test get_global_stats automatically connects if not connected."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.scan = AsyncMock(return_value=(0, []))
         driver = RedisDriver()
 
@@ -844,7 +847,7 @@ class TestRedisDriverInspectionAndManagement:
         stats = await driver.get_global_stats()
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         assert stats["pending"] == 0
 
     @patch("asynctasq.drivers.redis_driver.Redis")
@@ -853,7 +856,7 @@ class TestRedisDriverInspectionAndManagement:
         """Test get_running_tasks automatically connects if not connected."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.scan = AsyncMock(return_value=(0, []))
         driver = RedisDriver()
 
@@ -861,7 +864,7 @@ class TestRedisDriverInspectionAndManagement:
         tasks = await driver.get_running_tasks()
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         assert tasks == []
 
     @patch("asynctasq.drivers.redis_driver.Redis")
@@ -871,7 +874,7 @@ class TestRedisDriverInspectionAndManagement:
         # Arrange
         mock_client = AsyncMock()
         mock_client.zcard.return_value = 0
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.scan = AsyncMock(return_value=(0, []))
         mock_client.llen = AsyncMock(return_value=0)
         driver = RedisDriver()
@@ -880,7 +883,7 @@ class TestRedisDriverInspectionAndManagement:
         tasks, total = await driver.get_tasks(queue="default")
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         assert tasks == []
         assert total == 0
 
@@ -892,7 +895,7 @@ class TestRedisDriverInspectionAndManagement:
         mock_client = AsyncMock()
         mock_client.pipeline = MagicMock()
         mock_client.pipeline.return_value.__aenter__.return_value.execute = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         pipe = mock_client.pipeline.return_value.__aenter__.return_value
         pipe.execute.return_value = [1, 0, 0]
         driver = RedisDriver()
@@ -901,7 +904,7 @@ class TestRedisDriverInspectionAndManagement:
         result = await driver.delete_raw_task("default", b"task_data")
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         assert result is True
 
     @patch("asynctasq.drivers.redis_driver.Redis")
@@ -910,7 +913,7 @@ class TestRedisDriverInspectionAndManagement:
         """Test get_worker_stats automatically connects if not connected."""
         # Arrange
         mock_client = AsyncMock()
-        mock_redis_class.from_url.return_value = mock_client
+        mock_redis_class.from_pool.return_value = mock_client
         mock_client.scan = AsyncMock(return_value=(0, []))
         driver = RedisDriver()
 
@@ -918,7 +921,7 @@ class TestRedisDriverInspectionAndManagement:
         workers = await driver.get_worker_stats()
 
         # Assert
-        mock_redis_class.from_url.assert_called_once()
+        mock_redis_class.from_pool.assert_called_once()
         assert workers == []
 
 

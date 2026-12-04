@@ -62,7 +62,7 @@ services:
       start_period: 30s
 
   rabbitmq:
-    image: rabbitmq:4.4-management-alpine@sha256:e65f02835cd4c3d2160e5b983e2212be11432b1b4b59602f466e07cec5431e94
+    image: rabbitmq:4.4-management-alpine@sha256:74a59d9520d8b80f11871ba942e8a63645050b6500b5b74c22475c91ac4ad089
     container_name: rabbitmq-test
     ports:
       - "127.0.0.1:5672:5672"

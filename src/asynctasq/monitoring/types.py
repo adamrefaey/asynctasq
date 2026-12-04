@@ -6,7 +6,8 @@ from enum import Enum
 from typing import Any
 
 
-class EventType(str, Enum):
+# Preserve Enum's string formatting for callers of the public event API.
+class EventType(str, Enum):  # noqa: UP042
     """Event types for task and worker lifecycle tracking.
 
     Each event type corresponds to a specific state change in the

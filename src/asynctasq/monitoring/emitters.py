@@ -199,9 +199,6 @@ class RedisEventEmitter(EventEmitter):
     Requirements:
         - Redis server running and accessible
         - redis[hiredis] package installed (included with asynctasq[monitor])
-
-    The monitor package subscribes to the events channel and broadcasts
-    received events to WebSocket clients for real-time updates.
     """
 
     def __init__(
@@ -233,7 +230,14 @@ class RedisEventEmitter(EventEmitter):
 
             register(self.close, loop=loop)
             client = Redis.from_url(
-                self.redis_url, decode_responses=False, **redis_tls_options(self.redis_url)
+                self.redis_url,
+                decode_responses=False,
+                # Preserve the emitter defaults from before redis-py 8.
+                protocol=2,
+                socket_timeout=None,
+                socket_connect_timeout=None,
+                max_connections=2**31,
+                **redis_tls_options(self.redis_url),
             )
             self._clients[loop] = client
         return client

@@ -372,11 +372,11 @@ class TestDriverFactoryErrorHandling:
         # Patch import after config is created
         with patch(
             "builtins.__import__",
-            side_effect=lambda name, *args, **kwargs: (_ for _ in ()).throw(
-                ImportError(f"No module named '{name}'")
-            )
-            if name == "asynctasq.drivers.redis_driver"
-            else __import__(name, *args, **kwargs),
+            side_effect=lambda name, *args, **kwargs: (
+                (_ for _ in ()).throw(ImportError(f"No module named '{name}'"))
+                if name == "asynctasq.drivers.redis_driver"
+                else __import__(name, *args, **kwargs)
+            ),
         ):
             # Act & Assert
             with raises(ImportError, match="Redis driver requires the 'redis' optional dependency"):
@@ -389,11 +389,11 @@ class TestDriverFactoryErrorHandling:
         # Patch import after config is created
         with patch(
             "builtins.__import__",
-            side_effect=lambda name, *args, **kwargs: (_ for _ in ()).throw(
-                ImportError(f"No module named '{name}'")
-            )
-            if name == "asynctasq.drivers.sqs_driver"
-            else __import__(name, *args, **kwargs),
+            side_effect=lambda name, *args, **kwargs: (
+                (_ for _ in ()).throw(ImportError(f"No module named '{name}'"))
+                if name == "asynctasq.drivers.sqs_driver"
+                else __import__(name, *args, **kwargs)
+            ),
         ):
             # Act & Assert
             with raises(ImportError, match="SQS driver requires the 'sqs' optional dependency"):
@@ -406,11 +406,11 @@ class TestDriverFactoryErrorHandling:
         # Patch import after config is created
         with patch(
             "builtins.__import__",
-            side_effect=lambda name, *args, **kwargs: (_ for _ in ()).throw(
-                ImportError(f"No module named '{name}'")
-            )
-            if name == "asynctasq.drivers.postgres_driver"
-            else __import__(name, *args, **kwargs),
+            side_effect=lambda name, *args, **kwargs: (
+                (_ for _ in ()).throw(ImportError(f"No module named '{name}'"))
+                if name == "asynctasq.drivers.postgres_driver"
+                else __import__(name, *args, **kwargs)
+            ),
         ):
             # Act & Assert
             with raises(
@@ -425,11 +425,11 @@ class TestDriverFactoryErrorHandling:
         # Patch import after config is created
         with patch(
             "builtins.__import__",
-            side_effect=lambda name, *args, **kwargs: (_ for _ in ()).throw(
-                ImportError(f"No module named '{name}'")
-            )
-            if name == "asynctasq.drivers.mysql_driver"
-            else __import__(name, *args, **kwargs),
+            side_effect=lambda name, *args, **kwargs: (
+                (_ for _ in ()).throw(ImportError(f"No module named '{name}'"))
+                if name == "asynctasq.drivers.mysql_driver"
+                else __import__(name, *args, **kwargs)
+            ),
         ):
             # Act & Assert
             with raises(ImportError, match="MySQL driver requires the 'mysql' optional dependency"):
@@ -442,11 +442,11 @@ class TestDriverFactoryErrorHandling:
         # Patch import after config is created
         with patch(
             "builtins.__import__",
-            side_effect=lambda name, *args, **kwargs: (_ for _ in ()).throw(
-                ImportError(f"No module named '{name}'")
-            )
-            if name == "asynctasq.drivers.rabbitmq_driver"
-            else __import__(name, *args, **kwargs),
+            side_effect=lambda name, *args, **kwargs: (
+                (_ for _ in ()).throw(ImportError(f"No module named '{name}'"))
+                if name == "asynctasq.drivers.rabbitmq_driver"
+                else __import__(name, *args, **kwargs)
+            ),
         ):
             # Act & Assert
             with raises(
