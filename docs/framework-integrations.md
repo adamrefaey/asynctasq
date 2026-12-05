@@ -1,169 +1,55 @@
-# Framework Integrations
+# Framework integrations
 
-## Table of Contents
+## FastAPI integration
 
-- [Framework Integrations](#framework-integrations)
-  - [Table of Contents](#table-of-contents)
-  - [FastAPI Integration](#fastapi-integration)
+Install the FastAPI and broker extras plus an ASGI server. This example uses Redis and the `greet` task from the [README quick start](../README.md#quick-start).
 
-## FastAPI Integration
-
-AsyncTasQ provides seamless FastAPI integration with automatic lifecycle management and dependency injection.
-
-**Installation:**
-
-```bash
-# With uv
-uv add "asynctasq[fastapi]"
-
-# With pip
-pip install "asynctasq[fastapi]"
+```sh
+uv add "asynctasq[fastapi,redis]" uvicorn
 ```
 
-**Requirements:**
-
-- fastapi >= 0.109.0
-
-**Basic Setup:**
+Save the following as `api.py` alongside `app_tasks.py`.
 
 ```python
-from fastapi import FastAPI, Depends
-from asynctasq import AsyncTasQIntegration, task, Dispatcher
-from asynctasq.drivers.base_driver import BaseDriver
+from typing import Annotated
 
-# Create AsyncTasQ integration (uses global config or defaults)
-asynctasq = AsyncTasQIntegration()
+from fastapi import Depends, FastAPI, status
 
-# Create FastAPI app with asynctasq lifespan
-app = FastAPI(lifespan=asynctasq.lifespan)
+from asynctasq import AsyncTasQIntegration, Dispatcher
 
-# Define a task
-@task(queue='emails')
-async def send_email(to: str, subject: str, body: str):
-    print(f"Sending email to {to}: {subject}")
-    return f"Email sent to {to}"
+from app_tasks import greet
 
-# Use in endpoint
-@app.post("/send-email")
-async def send_email_route(to: str, subject: str, body: str):
-    task_id = await send_email(to=to, subject=subject, body=body).dispatch()
-    return {"task_id": task_id, "status": "queued"}
-```
+integration = AsyncTasQIntegration()
+app = FastAPI(lifespan=integration.lifespan)
 
-**Note:** `AsyncTasQIntegration` manages its own driver instance and lifecycle. You don't need to call `init()` when using this integration pattern.
 
-**Explicit Configuration:**
-
-```python
-from fastapi import FastAPI
-from asynctasq import AsyncTasQIntegration, Config, RedisConfig
-
-# Create config with specific settings
-config = Config(
-    driver="redis",
-    redis=RedisConfig(
-        url="redis://localhost:6379",
-        db=1
-    )
-)
-
-# Pass config to integration
-asynctasq = AsyncTasQIntegration(config=config)
-app = FastAPI(lifespan=asynctasq.lifespan)
-```
-
-**Dependency Injection:**
-
-```python
-@app.post("/dispatch-task")
-async def dispatch_task(
-    dispatcher: Dispatcher = Depends(asynctasq.get_dispatcher)
-):
-    # Use dispatcher directly
-    task_id = await dispatcher.dispatch(my_task)
+@app.post("/greetings/{name}", status_code=status.HTTP_202_ACCEPTED)
+async def queue_greeting(
+    name: str,
+    dispatcher: Annotated[Dispatcher, Depends(integration.get_dispatcher)],
+) -> dict[str, str]:
+    task_id = await dispatcher.dispatch(greet(name))
     return {"task_id": task_id}
-
-@app.get("/queue-stats")
-async def get_stats(
-    driver: BaseDriver = Depends(asynctasq.get_driver)
-):
-    # Access driver for queue inspection
-    size = await driver.get_queue_size("default")
-    return {"queue": "default", "size": size}
 ```
 
-**Custom Driver Instance:**
+Start the API and worker in separate terminals. Both use the same [backend settings](environment-variables.md).
 
-```python
-from fastapi import FastAPI
-from asynctasq import AsyncTasQIntegration
-from asynctasq.drivers.redis_driver import RedisDriver
-
-# Create and configure custom driver instance
-custom_driver = RedisDriver(url='redis://cache-server:6379', db=2)
-
-# Pass driver to integration
-asynctasq = AsyncTasQIntegration(driver=custom_driver)
-app = FastAPI(lifespan=asynctasq.lifespan)
+```sh
+uv run uvicorn api:app
 ```
 
-**Note:** You don't need to call `connect()` on the driver manually. `AsyncTasQIntegration` handles connection during startup and disconnection during shutdown automatically.
-
-**Alternative Pattern:** For simpler setups without dependency injection, you can use `init()` directly. See [Event Loop Integration](event-loop-integration.md#pattern-3-fastapi-integration-recommended) for this pattern.
-
-**Configuration Priority:**
-
-`AsyncTasQIntegration` uses the following priority order:
-
-1. **Explicit driver instance** - Highest priority (passed via `driver` parameter)
-2. **Explicit config** - Medium priority (passed via `config` parameter)
-3. **Global config** - Lowest priority (set via `init()`, environment variables, .env file, or defaults to Redis localhost)
-
-```python
-# Priority 1: Explicit driver (highest)
-custom_driver = RedisDriver(url='redis://prod:6379')
-AsyncTasQIntegration(driver=custom_driver)
-
-# Priority 2: Explicit config
-config = Config(driver='redis', redis=RedisConfig(url='redis://prod:6379'))
-AsyncTasQIntegration(config=config)
-
-# Priority 3: Global config (lowest)
-# Option 1: .env file (recommended)
-# Create .env with: ASYNCTASQ_DRIVER=redis
-init()  # Automatically loads from .env
-AsyncTasQIntegration()  # Uses .env-loaded config
-
-# Option 2: Code configuration (for quick testing)
-init({'driver': 'redis'})  # Set global config first
-AsyncTasQIntegration()      # Uses global config
-
-# For all configuration options, see environment-variables.md
+```sh
+uv run python -m asynctasq worker --task-module app_tasks
 ```
 
-**Important Notes:**
-
-- FastAPI integration handles **task dispatching only**
-- **Workers must run separately** to process tasks
-- Two processes required:
-  - **Terminal 1:** FastAPI app (dispatch tasks)
-  - **Terminal 2:** Worker (process tasks)
-
-**Example Deployment:**
-
-```bash
-# Terminal 1: Start FastAPI app
-uvicorn app:app --host 0.0.0.0 --port 8000
-
-# Terminal 2: Start worker
-# Configuration loaded from .env file automatically
-uv run asynctasq worker --queues default,emails --concurrency 10
+```sh
+curl -X POST http://127.0.0.1:8000/greetings/Ada
 ```
 
-**Features:**
+The route returns HTTP 202 with a task ID. The worker prints the greeting. Protect dispatch routes with your application's authorization before exposing them to other users.
 
-- Automatic driver connection on startup
-- Graceful driver disconnection on shutdown
-- Multiple configuration options (explicit config, driver instance, or global config)
-- Dependency injection for dispatcher and driver access
-- Works with all drivers (Redis, PostgreSQL, MySQL, RabbitMQ, AWS SQS)
+The integration connects its driver when the lifespan starts and disconnects it at shutdown. It uses an explicit `driver=` first, then a driver built from `config=`, then the global configuration. Use the injected dispatcher to reuse that connection. Calling a task's own `dispatch()` uses the default dispatcher cache.
+
+When the app has its own lifespan, enter `integration.lifespan(app)` as an async context manager within it. To enable producer events, call `init()` at startup and `await cleanup()` during shutdown on the same loop. For tests, install `httpx` and use `TestClient(app)` as a context manager so lifespan hooks execute. [FastAPI lifespan](https://fastapi.tiangolo.com/advanced/events/) · [Testing lifespan](https://fastapi.tiangolo.com/advanced/testing-events/)
+
+If FastAPI 0.165.1 returns HTTP 500 from OpenTelemetry's `get_logger()` with `opentelemetry-api==1.46.0`, upgrade the OpenTelemetry API in your project's lockfile. Version 1.46.1 restores the logging call used by FastAPI. [OpenTelemetry 1.46.1 release](https://github.com/open-telemetry/opentelemetry-python/releases/tag/v1.46.1)

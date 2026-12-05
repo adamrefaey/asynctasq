@@ -1,531 +1,91 @@
-# Environment Variables Configuration
+# Environment variables
 
-## Table of Contents
+Run `python -m asynctasq publish` to write an editable `.env.example`, or create a `.env` in the directory where the process starts. AsyncTasQ reads that file directly. Process environment variables override it. Keep credentials in a secret store or inject them into the process environment. [Configuration precedence](configuration.md#configuration-functions)
 
-- [Environment Variables Configuration](#environment-variables-configuration)
-  - [Table of Contents](#table-of-contents)
-  - [Getting Started with .env Files](#getting-started-with-env-files)
-  - [Configuration Priority](#configuration-priority)
-  - [Using Environment Variables](#using-environment-variables)
-    - [Basic Setup](#basic-setup)
-    - [Overriding Environment Variables](#overriding-environment-variables)
-  - [Available Environment Variables](#available-environment-variables)
-    - [Core Configuration](#core-configuration)
-      - [Driver Selection](#driver-selection)
-    - [Redis Driver](#redis-driver)
-    - [AWS SQS Driver](#aws-sqs-driver)
-    - [PostgreSQL Driver](#postgresql-driver)
-    - [MySQL Driver](#mysql-driver)
-    - [RabbitMQ Driver](#rabbitmq-driver)
-    - [Events and Monitoring](#events-and-monitoring)
-    - [Task Defaults](#task-defaults)
-    - [Process Pool (Worker Only)](#process-pool-worker-only)
-    - [Repository (Worker Only)](#repository-worker-only)
-  - [Example Configurations](#example-configurations)
-    - [Development Environment](#development-environment)
-    - [Production Environment](#production-environment)
-    - [Testing Environment](#testing-environment)
-    - [AWS SQS Production](#aws-sqs-production)
-  - [Usage Examples](#usage-examples)
-    - [Using .env File Only](#using-env-file-only)
-    - [Mixing .env and Code Configuration](#mixing-env-and-code-configuration)
-  - [Docker and Container Deployment](#docker-and-container-deployment)
-    - [Docker Compose Example](#docker-compose-example)
-    - [Kubernetes ConfigMap Example](#kubernetes-configmap-example)
-  - [Best Practices](#best-practices)
-    - [1. Never Commit Secrets](#1-never-commit-secrets)
-    - [2. Validate Configuration on Startup](#2-validate-configuration-on-startup)
-    - [3. Use Type-Safe Access](#3-use-type-safe-access)
-  - [Common Issues](#common-issues)
-    - [Configuration Not Loading](#configuration-not-loading)
-    - [Overriding Priority](#overriding-priority)
-    - [Type Validation](#type-validation)
-  - [Quick Migration Guide](#quick-migration-guide)
-    - [From Code Configuration](#from-code-configuration)
-    - [To Environment Variables](#to-environment-variables)
-  - [See Also](#see-also)
+All names below begin with `ASYNCTASQ_`. The [packaged template](../src/asynctasq/.env.example) contains sample values.
 
-AsyncTasQ supports configuration through environment variables and `.env` files, making it easy to configure your application for different environments without changing code.
+## Core settings
 
-## Getting Started with .env Files
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ASYNCTASQ_DRIVER` | `redis` | Select `redis`, `postgres`, `mysql`, `rabbitmq`, or `sqs`. |
+| `ASYNCTASQ_TASK_MODULES` | `[]` | JSON array of importable module names, for example `["myapp.tasks", "myapp.models"]`. The worker imports them at startup. |
 
-The quickest way to set up environment-based configuration is to use the `publish` command:
+### Task message settings
 
-```bash
-# Publish the .env.example template to your project
-asynctasq publish
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ASYNCTASQ_TASK_SIGNING_KEY` | Unset | HMAC key. Generate 32 random bytes and encode them as 64 hexadecimal characters. |
+| `ASYNCTASQ_MAX_TASK_PAYLOAD_BYTES` | `16777216` (16 MiB) | Positive maximum encoded task size, including the signature. Choose a value within the broker's message limit after transport encoding. |
 
-# Copy it to create your environment file
-cp .env.example .env
+Configure all parties that write or decode queued tasks consistently. Drain the affected queues before changing signing settings. [Queue security](best-practices.md#queue-security)
 
-# Edit .env with your actual configuration values
-```
+## Redis
 
-The published `.env.example` file contains:
-- All available environment variables with descriptions
-- Recommended default values
-- Examples for each driver configuration
-- Best practices and usage tips
+| Variable | Default |
+| --- | --- |
+| `ASYNCTASQ_REDIS_URL` | `redis://localhost:6379` |
+| `ASYNCTASQ_REDIS_PASSWORD` | Unset |
+| `ASYNCTASQ_REDIS_DB` | `0` |
+| `ASYNCTASQ_REDIS_MAX_CONNECTIONS` | `100` |
+| `ASYNCTASQ_REDIS_WARMUP_CONNECTIONS` | `0` |
+| `ASYNCTASQ_REDIS_DELAYED_TASK_INTERVAL` | `1.0` seconds |
 
-For more details on the publish command, see the [CLI Reference](cli-reference.md#publish-command).
+Use a database number from 0 to 15. A database selected in the URL takes precedence over `ASYNCTASQ_REDIS_DB`. Use `rediss://` for a TLS endpoint. [Redis driver](queue-drivers.md#redis-driver)
 
-## Configuration Priority
+## PostgreSQL and MySQL
 
-For detailed information about configuration priority, see [Configuration Guide](configuration.md#configuration-functions).
+Use the `ASYNCTASQ_POSTGRES_` or `ASYNCTASQ_MYSQL_` prefix.
 
-Quick summary (highest to lowest priority):
-1. Constructor arguments → 2. Environment variables → 3. `.env` file → 4. Defaults
+| Suffix | Default |
+| --- | --- |
+| `DSN` | `postgresql://test:test@localhost:5432/test_db` or `mysql://test:test@localhost:3306/test_db` |
+| `QUEUE_TABLE` | `task_queue` |
+| `DEAD_LETTER_TABLE` | `dead_letter_queue` |
+| `MIN_POOL_SIZE` | `10` |
+| `MAX_POOL_SIZE` | `10` |
+| `WARMUP_CONNECTIONS` | `0` |
 
-## Using Environment Variables
+Set the DSN explicitly outside local tests. Both pool sizes must be positive and the minimum must be at most the maximum. [SQL setup and TLS](queue-drivers.md#sql-schema-setup)
 
-### Basic Setup
+## RabbitMQ
 
-Create a `.env` file in your project root:
+| Variable | Default |
+| --- | --- |
+| `ASYNCTASQ_RABBITMQ_URL` | `amqp://guest:guest@localhost:5672/` |
+| `ASYNCTASQ_RABBITMQ_EXCHANGE_NAME` | `asynctasq` |
+| `ASYNCTASQ_RABBITMQ_PREFETCH_COUNT` | `1` |
+| `ASYNCTASQ_RABBITMQ_DELAYED_TASK_INTERVAL` | `1.0` seconds |
 
-```bash
-# .env
-ASYNCTASQ_DRIVER=redis
-ASYNCTASQ_REDIS_URL=redis://localhost:6379
-ASYNCTASQ_REDIS_DB=0
-```
+AsyncTasQ workers fetch messages with `basic.get`. Set worker concurrency to control concurrent execution. [RabbitMQ driver](queue-drivers.md#rabbitmq-driver)
 
-Then initialize AsyncTasQ without any configuration:
+## Amazon SQS
 
-```python
-from asynctasq import init
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ASYNCTASQ_SQS_REGION` | `us-east-1` | AWS region. |
+| `ASYNCTASQ_SQS_QUEUE_URL_PREFIX` | Unset | Optional account URL such as `https://sqs.us-east-1.amazonaws.com/123456789012`. The driver appends the queue name. |
+| `ASYNCTASQ_SQS_ENDPOINT_URL` | Unset | Custom service endpoint. Use HTTPS or local HTTP on loopback. |
+| `ASYNCTASQ_SQS_AWS_ACCESS_KEY_ID` | Unset | Explicit access key ID when needed. |
+| `ASYNCTASQ_SQS_AWS_SECRET_ACCESS_KEY` | Unset | Explicit secret access key when needed. |
 
-# Configuration is automatically loaded from .env
-init()
-```
+Leave both explicit credential settings unset to use the AWS SDK credential chain, for example a workload role. [SQS driver](queue-drivers.md#aws-sqs-driver)
 
-### Overriding Environment Variables
+## Runtime settings
 
-You can override environment variables by passing configuration directly:
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ASYNCTASQ_TASK_DEFAULTS_QUEUE` | `default` | Queue for class tasks without a queue override. Set worker queues with `--queues`. |
+| `ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS` | `3` | Default total attempts for class tasks, including the first execution. |
+| `ASYNCTASQ_TASK_DEFAULTS_RETRY_DELAY` | `60` seconds | Default base delay for class task retries and SQL driver requeues. |
+| `ASYNCTASQ_TASK_DEFAULTS_RETRY_STRATEGY` | `exponential` | Worker retry policy. Also accepts `fixed`. |
+| `ASYNCTASQ_EVENTS_ENABLE_ALL` | `false` | Enable event emission. |
+| `ASYNCTASQ_EVENTS_ENABLE_EVENT_EMITTER_REDIS` | `false` | Publish events to Redis when event emission is enabled. |
+| `ASYNCTASQ_EVENTS_REDIS_URL` | Unset | Event publisher URL. Falls back to `ASYNCTASQ_REDIS_URL`. Supply Redis event credentials in the URL. |
+| `ASYNCTASQ_EVENTS_CHANNEL` | `asynctasq:events` | Pub/Sub channel. |
+| `ASYNCTASQ_REPOSITORY_KEEP_COMPLETED_TASKS` | `false` | Retain completed records on Redis, PostgreSQL, MySQL, and RabbitMQ. |
+| `ASYNCTASQ_PROCESS_POOL_SIZE` | Unset | Value for `Config.process_pool.size`. Apply it through the `Worker` constructor. |
+| `ASYNCTASQ_PROCESS_POOL_MAX_TASKS_PER_CHILD` | Unset | Value for `Config.process_pool.max_tasks_per_child`. Apply it through the `Worker` constructor. |
+| `ASYNCTASQ_TORTOISE_ORM` | Unset | Optional JSON object for [worker-managed Tortoise setup](orm-integrations.md#tortoise-orm). |
 
-```python
-from asynctasq import init
-
-# This overrides ASYNCTASQ_REDIS_DB from .env
-init({
-    'redis': {'db': 5}  # Takes precedence over env var
-})
-```
-
-## Available Environment Variables
-
-This section documents the environment variable formats for AsyncTasQ configuration. For complete driver configuration examples, features, requirements, and best practices, see [Queue Drivers - Overview](queue-drivers.md#overview).
-
-### Core Configuration
-
-#### Driver Selection
-
-```bash
-# Select the queue driver
-ASYNCTASQ_DRIVER=redis  # Options: redis, sqs, postgres, mysql, rabbitmq
-```
-
-#### Task Message Settings
-
-| Variable | Value | Default |
-| -------- | ----- | ------- |
-| `ASYNCTASQ_TASK_MODULES` | JSON array of modules the worker imports at startup | `[]` |
-| `ASYNCTASQ_TASK_SIGNING_KEY` | Secret key generated from 32 random bytes and encoded as 64 hex characters | Unset |
-| `ASYNCTASQ_MAX_TASK_PAYLOAD_BYTES` | Maximum size of an encoded task message, including its signature | `16777216` |
-
-See the [queue security guide](best-practices.md#queue-security) for signing and key rotation.
-
-### Redis Driver
-
-For complete Redis driver documentation including features, setup, and best practices, see [Queue Drivers - Redis Driver](queue-drivers.md#redis-driver).
-
-```bash
-# Redis connection URL
-ASYNCTASQ_REDIS_URL=redis://localhost:6379
-
-# Redis password (optional)
-ASYNCTASQ_REDIS_PASSWORD=your_password
-
-# Redis database number (0-15)
-ASYNCTASQ_REDIS_DB=0
-
-# Maximum connections in pool
-ASYNCTASQ_REDIS_MAX_CONNECTIONS=100
-
-# Pre-establish N connections on startup
-ASYNCTASQ_REDIS_WARMUP_CONNECTIONS=0
-
-# Interval for background delayed task processing
-ASYNCTASQ_REDIS_DELAYED_TASK_INTERVAL=1.0
-```
-
-### AWS SQS Driver
-
-For complete AWS SQS driver documentation including features, IAM setup, and best practices, see [Queue Drivers - AWS SQS Driver](queue-drivers.md#aws-sqs-driver).
-
-```bash
-# AWS region
-ASYNCTASQ_SQS_REGION=us-east-1
-
-# Queue URL prefix (optional)
-ASYNCTASQ_SQS_QUEUE_URL_PREFIX=https://sqs.us-east-1.amazonaws.com/123456789012/
-
-# Custom endpoint URL (for LocalStack or testing)
-ASYNCTASQ_SQS_ENDPOINT_URL=http://localhost:4566
-
-# AWS credentials (optional, uses boto3 defaults if not set)
-ASYNCTASQ_SQS_AWS_ACCESS_KEY_ID=your_access_key
-ASYNCTASQ_SQS_AWS_SECRET_ACCESS_KEY=your_secret_key
-```
-
-### PostgreSQL Driver
-
-For complete PostgreSQL driver documentation including ACID guarantees, schema setup, and best practices, see [Queue Drivers - PostgreSQL Driver](queue-drivers.md#postgresql-driver).
-
-```bash
-# PostgreSQL connection DSN
-ASYNCTASQ_POSTGRES_DSN=postgresql://user:password@localhost:5432/dbname
-
-# Table names
-ASYNCTASQ_POSTGRES_QUEUE_TABLE=task_queue
-ASYNCTASQ_POSTGRES_DEAD_LETTER_TABLE=dead_letter_queue
-
-# Connection pool settings
-ASYNCTASQ_POSTGRES_MIN_POOL_SIZE=10
-ASYNCTASQ_POSTGRES_MAX_POOL_SIZE=10
-
-# Pre-establish N connections on startup
-ASYNCTASQ_POSTGRES_WARMUP_CONNECTIONS=0
-```
-
-### MySQL Driver
-
-For complete MySQL driver documentation including features, schema setup, and best practices, see [Queue Drivers - MySQL Driver](queue-drivers.md#mysql-driver).
-
-```bash
-# MySQL connection DSN
-ASYNCTASQ_MYSQL_DSN=mysql://user:password@localhost:3306/dbname
-
-# Table names
-ASYNCTASQ_MYSQL_QUEUE_TABLE=task_queue
-ASYNCTASQ_MYSQL_DEAD_LETTER_TABLE=dead_letter_queue
-
-# Connection pool settings
-ASYNCTASQ_MYSQL_MIN_POOL_SIZE=10
-ASYNCTASQ_MYSQL_MAX_POOL_SIZE=10
-
-# Pre-establish N connections on startup
-ASYNCTASQ_MYSQL_WARMUP_CONNECTIONS=0
-```
-
-### RabbitMQ Driver
-
-For complete RabbitMQ driver documentation including AMQP features, resilience, and best practices, see [Queue Drivers - RabbitMQ Driver](queue-drivers.md#rabbitmq-driver).
-
-```bash
-# RabbitMQ connection URL
-ASYNCTASQ_RABBITMQ_URL=amqp://guest:guest@localhost:5672/
-
-# Exchange name
-ASYNCTASQ_RABBITMQ_EXCHANGE_NAME=asynctasq
-
-# Prefetch count (number of messages to prefetch)
-ASYNCTASQ_RABBITMQ_PREFETCH_COUNT=1
-
-# Interval for background delayed task processing
-ASYNCTASQ_RABBITMQ_DELAYED_TASK_INTERVAL=1.0
-```
-
-### Events and Monitoring
-
-```bash
-# Redis URL for event emitter (optional)
-ASYNCTASQ_EVENTS_REDIS_URL=redis://localhost:6379
-
-# Event channel name
-ASYNCTASQ_EVENTS_CHANNEL=asynctasq:events
-
-# Enable Redis event emitter
-ASYNCTASQ_EVENTS_ENABLE_EVENT_EMITTER_REDIS=true
-
-# Enable ALL event emitters
-ASYNCTASQ_EVENTS_ENABLE_ALL=false
-```
-
-### Task Defaults
-
-```bash
-# Default queue name
-ASYNCTASQ_TASK_DEFAULTS_QUEUE=default
-
-# Default maximum retry attempts
-ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS=3
-
-# Default retry strategy (fixed or exponential)
-ASYNCTASQ_TASK_DEFAULTS_RETRY_STRATEGY=exponential
-
-# Default retry delay in seconds
-ASYNCTASQ_TASK_DEFAULTS_RETRY_DELAY=60
-```
-
-### Process Pool (Worker Only)
-
-```bash
-# Process pool size (defaults to CPU count if not set)
-ASYNCTASQ_PROCESS_POOL_SIZE=4
-
-# Maximum tasks per child process (unlimited if not set)
-ASYNCTASQ_PROCESS_POOL_MAX_TASKS_PER_CHILD=100
-```
-
-### Repository (Worker Only)
-
-```bash
-# Keep completed tasks in the queue
-ASYNCTASQ_REPOSITORY_KEEP_COMPLETED_TASKS=false
-```
-
-## Example Configurations
-
-### Development Environment
-
-```bash
-# .env.development
-ASYNCTASQ_DRIVER=redis
-ASYNCTASQ_REDIS_URL=redis://localhost:6379
-ASYNCTASQ_REDIS_DB=0
-ASYNCTASQ_TASK_DEFAULTS_QUEUE=dev_queue
-ASYNCTASQ_EVENTS_ENABLE_EVENT_EMITTER_REDIS=true
-```
-
-### Production Environment
-
-```bash
-# .env.production
-ASYNCTASQ_DRIVER=postgres
-ASYNCTASQ_POSTGRES_DSN=postgresql://user:password@prod-db:5432/asynctasq
-ASYNCTASQ_POSTGRES_MIN_POOL_SIZE=20
-ASYNCTASQ_POSTGRES_MAX_POOL_SIZE=50
-ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS=5
-ASYNCTASQ_TASK_DEFAULTS_RETRY_STRATEGY=exponential
-ASYNCTASQ_REPOSITORY_KEEP_COMPLETED_TASKS=true
-```
-
-### Testing Environment
-
-```bash
-# .env.test
-ASYNCTASQ_DRIVER=redis
-ASYNCTASQ_REDIS_URL=redis://localhost:6379
-ASYNCTASQ_REDIS_DB=15
-ASYNCTASQ_TASK_DEFAULTS_QUEUE=test_queue
-```
-
-### AWS SQS Production
-
-```bash
-# .env.aws
-ASYNCTASQ_DRIVER=sqs
-ASYNCTASQ_SQS_REGION=us-west-2
-ASYNCTASQ_SQS_QUEUE_URL_PREFIX=https://sqs.us-west-2.amazonaws.com/123456789012/
-# AWS credentials are usually loaded from IAM roles in production
-```
-
-## Usage Examples
-
-### Using .env File Only
-
-```python
-# app.py
-from asynctasq import init, task
-
-# All configuration loaded from .env
-init()
-
-@task()
-async def process_data(data: str):
-    print(f"Processing: {data}")
-```
-
-### Mixing .env and Code Configuration
-
-```python
-# app.py
-from asynctasq import init, RedisConfig
-
-# Base config from .env, override specific settings
-init({
-    'redis': RedisConfig(db=5, max_connections=200)
-})
-```
-
-## Docker and Container Deployment
-
-### Docker Compose Example
-
-```yaml
-# docker-compose.yml
-version: '3.8'
-
-services:
-  worker:
-    image: myapp:latest
-    environment:
-      ASYNCTASQ_DRIVER: redis
-      ASYNCTASQ_REDIS_URL: redis://redis:6379
-      ASYNCTASQ_REDIS_DB: 0
-      ASYNCTASQ_TASK_DEFAULTS_QUEUE: production
-      ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS: 5
-    depends_on:
-      - redis
-
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-```
-
-### Kubernetes ConfigMap Example
-
-```yaml
-# deployment.yaml
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: asynctasq-config
-data:
-  ASYNCTASQ_DRIVER: "postgres"
-  ASYNCTASQ_POSTGRES_DSN: "postgresql://user:password@postgres:5432/asynctasq"
-  ASYNCTASQ_POSTGRES_MIN_POOL_SIZE: "20"
-  ASYNCTASQ_POSTGRES_MAX_POOL_SIZE: "50"
-  ASYNCTASQ_TASK_DEFAULTS_QUEUE: "production"
-  ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS: "5"
-```
-
-## Best Practices
-
-### 1. Never Commit Secrets
-
-Add `.env` to your `.gitignore`:
-
-```gitignore
-# .gitignore
-.env
-.env.local
-.env.production
-```
-
-Provide a template instead:
-
-```bash
-# .env.example
-ASYNCTASQ_DRIVER=redis
-ASYNCTASQ_REDIS_URL=redis://localhost:6379
-ASYNCTASQ_REDIS_PASSWORD=your_password_here
-```
-
-### 2. Validate Configuration on Startup
-
-```python
-from asynctasq import init, Config
-
-init()
-
-# Validate configuration
-config = Config.get()
-assert config.driver in ['redis', 'sqs', 'postgres', 'mysql', 'rabbitmq']
-print(f"✓ Using {config.driver} driver")
-```
-
-### 3. Use Type-Safe Access
-
-```python
-from asynctasq import Config
-
-config = Config.get()
-
-# Type-safe access to configuration
-if config.driver == 'redis':
-    print(f"Redis URL: {config.redis.url}")
-    print(f"Redis DB: {config.redis.db}")
-```
-
-## Common Issues
-
-### Configuration Not Loading
-
-The `.env` file must be in the directory where you run your application. Variable names are case-sensitive and must start with `ASYNCTASQ_` prefix.
-
-### Overriding Priority
-
-Remember the priority order:
-1. Constructor arguments (highest)
-2. Environment variables
-3. .env file
-4. Defaults (lowest)
-
-```python
-# Constructor arguments always win
-init({
-    'driver': 'redis'  # Overrides ASYNCTASQ_DRIVER env var
-})
-```
-
-### Type Validation
-
-Pydantic validates and converts types automatically:
-
-```bash
-# This works - string "5" is converted to int 5
-ASYNCTASQ_REDIS_DB=5
-
-# This also works
-ASYNCTASQ_REDIS_DB="5"
-
-# This fails validation - must be 0-15
-ASYNCTASQ_REDIS_DB=20
-```
-
-## Quick Migration Guide
-
-### From Code Configuration
-
-```python
-from asynctasq import init, RedisConfig
-
-init({
-    'driver': 'redis',
-    'redis': RedisConfig(
-        url='redis://localhost:6379',
-        db=0,
-        max_connections=100
-    ),
-    'task_defaults': {
-        'queue': 'production',
-        'max_attempts': 5
-    }
-})
-```
-
-### To Environment Variables
-
-```bash
-# .env
-ASYNCTASQ_DRIVER=redis
-ASYNCTASQ_REDIS_URL=redis://localhost:6379
-ASYNCTASQ_REDIS_DB=0
-ASYNCTASQ_REDIS_MAX_CONNECTIONS=100
-ASYNCTASQ_TASK_DEFAULTS_QUEUE=production
-ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS=5
-```
-
-```python
-from asynctasq import init
-
-init()  # Loads from .env automatically
-```
-
-## See Also
-
-- [Configuration Guide](configuration.md) - Detailed configuration options
-- [Installation Guide](installation.md) - Getting started
-- [Queue Drivers](queue-drivers.md) - Driver-specific configuration
+Execution and visibility timeouts are [per-task settings](task-definitions.md#task-configuration). See the [process pool guide](configuration.md#process-pool-configuration) for effective defaults and platform limits.

@@ -20,7 +20,7 @@ def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None 
         type=str,
         choices=list(DRIVERS),
         default=default_driver,
-        help="Queue driver to use (default: 'redis')",
+        help="Queue backend",
     )
 
     # Redis options
@@ -149,7 +149,10 @@ def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None 
     )
 
     # Events options
-    events_group = parser.add_argument_group("Events options")
+    events_group = parser.add_argument_group(
+        "Event compatibility options",
+        "Configure CLI worker events with ASYNCTASQ_EVENTS_* environment variables.",
+    )
     events_group.add_argument(
         "--events-redis-url",
         type=str,
@@ -167,16 +170,16 @@ def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None 
     )
 
     # Task defaults options (worker context only)
-    task_defaults_group = parser.add_argument_group("Task defaults options (worker context only)")
+    task_defaults_group = parser.add_argument_group("Task defaults options")
     task_defaults_group.add_argument(
         "--task-defaults-queue",
         type=str,
-        help="Default queue name for tasks (default: 'default')",
+        help="Class task queue setting. Use --queues to select queues for the CLI worker.",
     )
     task_defaults_group.add_argument(
         "--task-defaults-max-attempts",
         type=int,
-        help="Default maximum retry attempts (default: 3)",
+        help="Fallback total attempts for tasks without an encoded limit (default: 3)",
     )
     task_defaults_group.add_argument(
         "--task-defaults-retry-strategy",
@@ -187,30 +190,33 @@ def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None 
     task_defaults_group.add_argument(
         "--task-defaults-retry-delay",
         type=int,
-        help="Base retry delay in seconds (default: 60)",
+        help="Fallback retry and SQL requeue delay in seconds (default: 60)",
     )
     task_defaults_group.add_argument(
         "--task-defaults-timeout",
         type=int,
-        help="Default task timeout in seconds (default: None)",
+        help="Compatibility option. Set execution timeout on the task.",
     )
     task_defaults_group.add_argument(
         "--task-defaults-visibility-timeout",
         type=int,
-        help="Visibility timeout for crash recovery in seconds (worker context only, default: 3600)",
+        help="Compatibility option. Set visibility timeout on the task.",
     )
 
     # Process pool options (worker context only)
-    process_pool_group = parser.add_argument_group("Process pool options (worker context only)")
+    process_pool_group = parser.add_argument_group(
+        "Process pool compatibility options",
+        "The CLI worker uses default pools. Customize them through the Worker constructor.",
+    )
     process_pool_group.add_argument(
         "--process-pool-size",
         type=int,
-        help="Number of worker processes for CPU-bound tasks (default: None, auto-detect CPU count)",
+        help="Use Worker(process_pool_size=...) to set the pool size.",
     )
     process_pool_group.add_argument(
         "--process-pool-max-tasks-per-child",
         type=int,
-        help="Recycle worker processes after N tasks (default: None)",
+        help="Use Worker(process_pool_max_tasks_per_child=...) to set the recycling limit.",
     )
 
     # Repository options (worker context only)
@@ -242,7 +248,7 @@ def create_parser() -> argparse.ArgumentParser:
     # Worker subcommand
     worker_parser = subparsers.add_parser(
         "worker",
-        description="Start a worker to process tasks from queues",
+        description="Process tasks using the configured driver (Redis by default)",
         help="Start a worker to process tasks",
     )
     add_driver_args(worker_parser)
@@ -268,7 +274,7 @@ def create_parser() -> argparse.ArgumentParser:
     # Migrate subcommand
     migrate_parser = subparsers.add_parser(
         "migrate",
-        description="Initialize database schema for PostgreSQL or MySQL driver",
+        description="Initialize the queue schema for PostgreSQL (default) or MySQL",
         help="Initialize database schema",
     )
     add_driver_args(migrate_parser, default_driver="postgres")

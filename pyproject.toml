@@ -1,7 +1,7 @@
 [project]
 name = "asynctasq"
 version = "2.0.1"
-description = "AsyncTasQ: A modern, async-first, type-safe task queue Python package inspired by Laravel. Native FastAPI integration. Switch between multiple queue backends (Redis, PostgreSQL, MySQL, RabbitMQ, AWS SQS) with one config line. Automatic, smart ORM serialization (SQLAlchemy, Django, Tortoise) using msgpack reduces payloads by 90%+."
+description = "Asyncio task queue for Python with Redis, PostgreSQL, MySQL, RabbitMQ, and Amazon SQS backends."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"

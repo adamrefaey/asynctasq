@@ -21,26 +21,11 @@ logger = logging.getLogger(__name__)
 
 
 class AsyncTasQIntegration:
-    """FastAPI integration for asynctasq.
+    """Manage a driver and dispatcher with the FastAPI lifespan.
 
-    Manages the lifecycle of queue drivers and dispatchers within FastAPI applications.
-    Handles connection setup on startup and cleanup on shutdown.
-
-    Example:
-        ```python
-        from fastapi import FastAPI
-        from asynctasq.integrations.fastapi import AsyncTasQIntegration
-
-        # Auto-configure from environment variables
-        asynctasq = AsyncTasQIntegration()
-        app = FastAPI(lifespan=asynctasq.lifespan)
-
-        # Or with explicit configuration
-        from asynctasq.config import Config
-        config = Config(driver="redis", redis_url="redis://localhost:6379")
-        asynctasq = AsyncTasQIntegration(config=config)
-        app = FastAPI(lifespan=asynctasq.lifespan)
-        ```
+    Pass the integration's lifespan to FastAPI and inject its get_dispatcher
+    dependency into routes that enqueue tasks. See docs/framework-integrations.md
+    for a working app and worker example.
     """
 
     def __init__(
@@ -132,36 +117,10 @@ class AsyncTasQIntegration:
             self._initialized = False
 
     def get_dispatcher(self) -> Dispatcher:
-        """Get the dispatcher instance for dependency injection.
+        """Return the integration's dispatcher inside the app lifespan.
 
-        Returns:
-            Dispatcher instance
-
-        Raises:
-            RuntimeError: If integration has not been initialized (app not started)
-
-        Note:
-            This returns the dispatcher managed by this integration instance.
-            Tasks using `task.dispatch()` will use the global dispatcher system,
-            which may create a separate dispatcher. For consistency, consider
-            using this dispatcher directly via dependency injection.
-
-        Example:
-            ```python
-            from fastapi import Depends
-            from asynctasq.integrations.fastapi import AsyncTasQIntegration
-
-            asynctasq = AsyncTasQIntegration()
-            app = FastAPI(lifespan=asynctasq.lifespan)
-
-            @app.post("/dispatch")
-            async def dispatch_task(
-                dispatcher: Dispatcher = Depends(asynctasq.get_dispatcher)
-            ):
-                # Use dispatcher to dispatch tasks directly
-                task_id = await dispatcher.dispatch(my_task)
-                return {"task_id": task_id}
-            ```
+        Use this dependency to dispatch through the managed connection.
+        Calling a task's own dispatch() uses the default dispatcher cache.
         """
         if not self._initialized or self._dispatcher is None:
             raise RuntimeError(
@@ -171,30 +130,7 @@ class AsyncTasQIntegration:
         return self._dispatcher
 
     def get_driver(self) -> BaseDriver:
-        """Get the driver instance for dependency injection.
-
-        Returns:
-            BaseDriver instance
-
-        Raises:
-            RuntimeError: If integration has not been initialized (app not started)
-
-        Example:
-            ```python
-            from fastapi import Depends
-            from asynctasq.integrations.fastapi import AsyncTasQIntegration
-
-            asynctasq = AsyncTasQIntegration()
-            app = FastAPI(lifespan=asynctasq.lifespan)
-
-            @app.get("/queue-stats")
-            async def get_stats(
-                driver: BaseDriver = Depends(asynctasq.get_driver)
-            ):
-                size = await driver.get_queue_size("default")
-                return {"queue_size": size}
-            ```
-        """
+        """Return the integration's driver inside the app lifespan."""
         if not self._initialized or self._dispatcher is None:
             raise RuntimeError(
                 "AsyncTasQIntegration not initialized. "

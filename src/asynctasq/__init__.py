@@ -124,100 +124,19 @@ def init(
     event_emitters: list[EventEmitter] | None = None,
     tortoise_config: dict | None = None,
 ) -> None:
-    """Initialize AsyncTasQ with configuration and event emitters.
+    """Initialize global settings and event emitters at application startup.
 
-    This function must be called before using any AsyncTasQ functionality.
-    It is recommended to call it as early as possible in your main script.
+    Explicit overrides take precedence over environment variables, the local
+    .env file, and defaults. Use the settings class for a partial override,
+    for example init({"redis": RedisConfig(db=2)}).
 
-    Configuration can be provided in three ways (in order of precedence):
-    1. Constructor arguments via config_overrides (highest priority)
-    2. Environment variables with ASYNCTASQ_ prefix
-    3. .env file in the current directory
-
-    This function automatically registers cleanup hooks that work with any
-    event loop (asyncio, uvloop, or custom):
-    - If called from within a running event loop, cleanup is attached to
-      that loop's close() method
-    - If called outside an event loop, the first dispatch registers cleanup in its loop
+    AsyncTasQ attaches cleanup to the running loop when possible. In an
+    application that owns its loop, await cleanup() during shutdown.
 
     Args:
-        config_overrides: Optional dictionary of configuration overrides.
-            Keys can include: driver, redis, sqs, postgres, mysql, rabbitmq,
-            events, task_defaults, process_pool, repository.
-            Values passed here override environment variables.
-
-            Examples:
-                # Simple driver selection
-                init({'driver': 'redis'})
-
-                # Override specific settings
-                init({
-                    'driver': 'redis',
-                    'redis': {'url': 'redis://localhost:6379', 'db': 1}
-                })
-
-                # Or use full config objects
-                init({
-                    'driver': 'postgres',
-                    'postgres': PostgresConfig(dsn='postgresql://localhost/db')
-                })
-
-        event_emitters: Optional list of additional event emitters to register
-            for monitoring and logging task/worker events
-
-        tortoise_config: Optional Tortoise ORM configuration dictionary.
-            The worker uses it to initialize one Tortoise context before
-            processing tasks and closes its connections after shutdown.
-
-            Example:
-                tortoise_config={
-                    "db_url": "postgres://user:pass@localhost/db",
-                    "modules": {"models": ["myapp.models"]}
-                }
-
-    Environment Variables:
-        Configuration can be set via environment variables with ASYNCTASQ_ prefix.
-        See Config class documentation for full list of available variables.
-
-        Example .env file:
-            ASYNCTASQ_DRIVER=redis
-            ASYNCTASQ_REDIS_URL=redis://localhost:6379
-            ASYNCTASQ_REDIS_DB=1
-            ASYNCTASQ_TASK_DEFAULTS_QUEUE=my_queue
-            ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS=5
-
-    Note:
-        AsyncTasQ now works seamlessly with any event loop:
-        - Use `asyncio.run()` or `asynctasq.utils.loop.run()` for scripts
-        - Use `await` directly in FastAPI, Jupyter, or other async contexts
-        - Cleanup happens automatically when the event loop closes
-
-    Example:
-        >>> from asynctasq import init
-        >>> import asyncio
-        >>>
-        >>> # Initialize with Redis driver
-        >>> init({'driver': 'redis'})
-        >>>
-        >>> # Or with environment variables in .env:
-        >>> # ASYNCTASQ_DRIVER=redis
-        >>> # ASYNCTASQ_REDIS_URL=redis://localhost:6379
-        >>> init()  # Loads from .env
-        >>>
-        >>> # Works with any event loop
-        >>> async def main():
-        ...     # Your async code here
-        ...     pass
-        >>>
-        >>> # Option 1: Use standard asyncio
-        >>> asyncio.run(main())
-        >>>
-        >>> # Option 2: Use AsyncTasQ's runner (with uvloop support)
-        >>> from asynctasq import run
-        >>> run(main())
-        >>>
-        >>> # Option 3: In FastAPI/running loop - just await directly
-        >>> # Cleanup happens automatically when the loop closes
+        config_overrides: Constructor arguments for the replacement global Config.
+        event_emitters: Extra emitters used when event emission is enabled.
+        tortoise_config: Settings for a worker-managed Tortoise ORM context.
     """
     # Apply configuration overrides
     if config_overrides:

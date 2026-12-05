@@ -294,17 +294,14 @@ class EventsConfig(BaseSettings):
 
 
 class TaskDefaultsConfig(BaseSettings):
-    """Default task configuration.
+    """Default task configuration and worker retry strategy.
 
-    Context specificity:
-    - queue: Both dispatch and worker contexts (used when dispatching, stored in task)
-    - max_attempts: Both contexts (used when dispatching, stored in task; used by worker when retrying)
-    - retry_strategy: Both contexts (used when dispatching, stored in task; used by worker when retrying)
-    - retry_delay: Both contexts (used when dispatching, stored in task; used by worker when retrying)
+    Class tasks inherit the queue, attempt limit, and base retry delay. Function
+    tasks use their decorator settings. The worker chooses the retry strategy.
 
     Environment variables:
         ASYNCTASQ_TASK_DEFAULTS_QUEUE: Default queue name (default: default)
-        ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS: Default max attempts (default: 3)
+        ASYNCTASQ_TASK_DEFAULTS_MAX_ATTEMPTS: Default total attempts (default: 3)
         ASYNCTASQ_TASK_DEFAULTS_RETRY_STRATEGY: Default retry strategy [fixed, exponential] (default: exponential)
         ASYNCTASQ_TASK_DEFAULTS_RETRY_DELAY: Default retry delay in seconds (default: 60)
     """
@@ -350,12 +347,12 @@ class TaskDefaultsConfig(BaseSettings):
 class ProcessPoolConfig(BaseSettings):
     """Process pool configuration for CPU-bound tasks.
 
-    Context: Worker context only.
-    Only used by workers when executing AsyncProcessTask or SyncProcessTask tasks.
+    Pass these settings to a programmatic Worker as process_pool_size and
+    process_pool_max_tasks_per_child.
 
     Environment variables:
-        ASYNCTASQ_PROCESS_POOL_SIZE: Process pool size (default: None = CPU count)
-        ASYNCTASQ_PROCESS_POOL_MAX_TASKS_PER_CHILD: Max tasks per child process (default: None = unlimited)
+        ASYNCTASQ_PROCESS_POOL_SIZE: Pool size (default: available CPU count, subject to platform limits)
+        ASYNCTASQ_PROCESS_POOL_MAX_TASKS_PER_CHILD: Tasks per child (default: 100 where supported)
     """
 
     model_config = SettingsConfigDict(

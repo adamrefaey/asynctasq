@@ -440,24 +440,10 @@ class RabbitMQDriver(BaseDriver):
             self._forget_receipt(queue_name, receipt_handle)
 
     async def mark_failed(self, queue_name: str, receipt_handle: bytes) -> None:
-        """Mark task as permanently failed (acknowledge without requeue).
+        """Acknowledge a terminal failure using the original delivery receipt.
 
-        Args:
-            queue_name: Name of the queue
-            receipt_handle: Task data bytes from dequeue (used as key in _receipt_handles)
-
-        Implementation:
-            - Looks up message in _receipt_handles dict using receipt_handle as key
-            - If message found: acknowledges it (removes from queue without requeue)
-            - Removes receipt_handle from dict after ack
-            - Idempotent: safe to call multiple times (no-op if handle not found)
-            - RabbitMQ doesn't have built-in failed task tracking, so this just removes
-              the message from the queue. For DLQ support, configure dead-letter exchanges
-              at the RabbitMQ queue level.
-
-        Note:
-            For proper failed task tracking, configure a dead-letter exchange in RabbitMQ.
-            This method simply acknowledges the message to remove it from the queue.
+        Broker dead-letter policies cover conditions such as rejection or expiry.
+        Record terminal application failures in a task failure hook or event consumer.
         """
         message = self._receipt_handles.get(queue_name, receipt_handle)
 
@@ -493,32 +479,10 @@ class RabbitMQDriver(BaseDriver):
         include_delayed: bool,
         include_in_flight: bool,
     ) -> int:
-        """Get number of tasks in queue.
+        """Count ready messages and optionally delayed or in-flight deliveries.
 
-        Args:
-            queue_name: Name of the queue
-            include_delayed: Include delayed tasks in count
-            include_in_flight: Include in-flight tasks in count
-
-        Returns:
-            Task count based on parameters:
-            - Both False: Only ready tasks in main queue
-            - include_delayed=True: Ready + delayed tasks
-            - include_in_flight=True: Ready tasks (in-flight not tracked)
-            - Both True: Ready + delayed tasks (in-flight not tracked)
-
-        Implementation:
-            - Gets main queue size via queue.declare().message_count
-            - If include_delayed: adds delayed queue size
-            - Note: include_in_flight is not supported (requires management API)
-            - In-flight messages are those delivered but not yet acknowledged
-            - Queue auto-created if doesn't exist
-
-        Note:
-            RabbitMQ doesn't provide exact in-flight counts without management API.
-            This implementation uses queue.declare() to get message count,
-            which includes ready messages only.
-            In-flight messages are tracked by unacknowledged messages.
+        Declares the requested queues if needed. The in-flight count covers
+        unacknowledged deliveries held by this driver instance.
         """
         if self.channel is None:
             await self.connect()

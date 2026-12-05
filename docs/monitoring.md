@@ -1,373 +1,52 @@
 # Monitoring
 
-## Table of Contents
+AsyncTasQ exposes queue snapshots and optional lifecycle events. Queue metrics come from the driver. Events describe activity as it happens.
 
-- [Monitoring](#monitoring)
-  - [Table of Contents](#table-of-contents)
-  - [Overview](#overview)
-  - [Event System](#event-system)
-    - [Event Types](#event-types)
-      - [Task Events](#task-events)
-      - [Worker Events](#worker-events)
-    - [Event Data Structures](#event-data-structures)
-    - [Event Emitters](#event-emitters)
-      - [Logging Emitter (Default)](#logging-emitter-default)
-      - [Redis Emitter](#redis-emitter)
-    - [Event Registry](#event-registry)
-  - [Configuration](#configuration)
-    - [Configuration Options](#configuration-options)
-  - [Consuming Events](#consuming-events)
-  - [Queue Statistics](#queue-statistics)
-    - [Queue Operations](#queue-operations)
-    - [Worker Operations](#worker-operations)
-    - [Task Operations](#task-operations)
-  - [Best Practices](#best-practices)
-    - [Production Monitoring](#production-monitoring)
-    - [Performance Considerations](#performance-considerations)
-    - [Security](#security)
-  - [Troubleshooting](#troubleshooting)
-    - [Events Not Appearing](#events-not-appearing)
-    - [High Memory Usage](#high-memory-usage)
-    - [Missing Events](#missing-events)
+## Lifecycle events
 
-AsyncTasQ provides comprehensive monitoring capabilities through real-time event streaming and queue statistics. This enables observability, alerting, and dashboards for production task queue operations.
+Enable event emission on the producer and worker. The logging emitter writes INFO-level records. For Redis Pub/Sub, install the `monitor` extra or the `redis` extra and enable the Redis emitter as well.
 
-## Overview
-
-Monitoring in AsyncTasQ consists of two main components:
-
-1. **Event Streaming**: Real-time events emitted during task and worker lifecycles
-2. **Queue Statistics**: Historical and current metrics about queues, workers, and tasks
-
-When enabled, the Redis emitter publishes events to Redis Pub/Sub.
-
-## Event System
-
-### Event Types
-
-AsyncTasQ emits events for all major lifecycle changes:
-
-#### Task Events
-
-| Event             | Description                                   |
-| ----------------- | --------------------------------------------- |
-| `task_enqueued`   | Task added to queue, awaiting execution       |
-| `task_started`    | Worker began executing the task               |
-| `task_completed`  | Task finished successfully                    |
-| `task_failed`     | Task failed after exhausting retries          |
-| `task_reenqueued` | Task failed and will be retried (re-enqueued) |
-| `task_cancelled`  | Task was cancelled/revoked before completion  |
-
-#### Worker Events
-
-| Event              | Description                                 |
-| ------------------ | ------------------------------------------- |
-| `worker_online`    | Worker started and ready to process tasks   |
-| `worker_heartbeat` | Periodic status update (default: every 60s) |
-| `worker_offline`   | Worker shutting down gracefully             |
-
-### Event Data Structures
-
-Events are immutable dataclasses with comprehensive metadata:
-
-```python
-from asynctasq import TaskEvent, WorkerEvent, EventType
-
-# Task event example
-task_event = TaskEvent(
-    event_type=EventType.TASK_COMPLETED,
-    task_id="abc123",
-    task_name="SendEmailTask",
-    queue="default",
-    worker_id="worker-1",
-    attempt=1,
-    duration_ms=150,
-    result={"email_sent": True}
-)
-
-# Worker event example
-worker_event = WorkerEvent(
-    event_type=EventType.WORKER_HEARTBEAT,
-    worker_id="worker-1",
-    hostname="web-01",
-    active=3,  # Currently executing tasks
-    processed=150,  # Total tasks processed
-    queues=("default", "high-priority"),
-    uptime_seconds=3600
-)
+```dotenv
+ASYNCTASQ_EVENTS_ENABLE_ALL=true
+ASYNCTASQ_EVENTS_ENABLE_EVENT_EMITTER_REDIS=true
+ASYNCTASQ_EVENTS_REDIS_URL=redis://localhost:6379
+ASYNCTASQ_EVENTS_CHANNEL=asynctasq:events
 ```
 
-### Event Emitters
+Call `init()` at application startup. The CLI worker initializes its event registry from the environment. Subscribe to the configured channel and decode each message's `data` with `msgspec.msgpack.decode()`. The event contains a string `event_type` and an ISO 8601 `timestamp`.
 
-AsyncTasQ supports multiple event emitters that can be used simultaneously:
+| Source | Events | Fields |
+| --- | --- | --- |
+| Producer and task execution | `task_enqueued`, `task_started`, `task_completed`, `task_reenqueued`, `task_failed` | `task_id`, `task_name`, `queue`, `worker_id`, `attempt`, and optional duration or error details |
+| Worker lifecycle | `worker_online`, `worker_heartbeat`, `worker_offline` | `worker_id`, `hostname`, and event-specific fields such as queues, active count, and processed count |
 
-#### Logging Emitter (Default)
+Use heartbeats to estimate worker liveness. They default to 60 seconds. A completion event describes task execution and can precede acknowledgment of the delivery.
 
-Always enabled, logs events at INFO level for development and debugging:
+Pub/Sub delivers to connected subscribers. Each AsyncTasQ event loop buffers up to 1,024 pending events and can drop excess events if emitters fall behind. Shutdown flushes the buffer within a bounded wait. Use durable application records for any history you must retain, and restrict access to event channels because failure records can contain exceptions and tracebacks.
 
-```python
-from asynctasq import LoggingEventEmitter
+To publish elsewhere, implement the async `emit()` and `close()` methods of `EventEmitter`. Register the emitter with `init(event_emitters=[...])` in an application that has event emission enabled. [Environment settings](environment-variables.md#runtime-settings)
 
-emitter = LoggingEventEmitter()
-# Events are logged automatically when emitted
-```
-
-#### Redis Emitter
-
-Publishes events to Redis Pub/Sub for consumption by monitoring tools:
+## Queue statistics
 
 ```python
-from asynctasq import RedisEventEmitter
+from asynctasq import Config, DriverFactory, MonitoringService, run
 
-emitter = RedisEventEmitter(
-    redis_url="redis://localhost:6379",
-    channel="asynctasq:events"
-)
-```
 
-### Event Registry
-
-The `EventRegistry` manages all emitters and broadcasts events to them:
-
-```python
-from asynctasq import EventRegistry
-
-# Initialize with default emitters based on config
-EventRegistry.init()
-
-# Emit an event to all registered emitters
-await EventRegistry.emit(task_event)
-
-# Clean up when shutting down
-await EventRegistry.close_all()
-```
-
-## Configuration
-
-Enable Redis event emission in your AsyncTasQ configuration:
-
-```python
-from asynctasq import init, EventsConfig, RedisConfig
-
-init(
-    driver='redis',
-    redis=RedisConfig(url='redis://localhost:6379'),
-    events=EventsConfig(
-        enable_event_emitter_redis=True,  # Enable Redis event emission
-        redis_url='redis://events.example.com:6379',  # Optional: separate Redis for events
-        channel='asynctasq:prod:events'  # Pub/Sub channel name
-    )
-)
-```
-
-### Configuration Options
-
-Configuration group: `events` (type: `EventsConfig`)
-
-| Option                       | Type        | Description                                      | Default            |
-| ---------------------------- | ----------- | ------------------------------------------------ | ------------------ |
-| `enable_event_emitter_redis` | bool        | Enable/disable Redis event emission              | `False`            |
-| `redis_url`                  | str \| None | Redis URL for events (falls back to `redis.url`) | `None`             |
-| `channel`                    | str         | Redis Pub/Sub channel name                       | `asynctasq:events` |
-
-**Note:** Events are always logged at INFO level for development and debugging.
-
-## Consuming Events
-
-Subscribe to the configured Redis Pub/Sub channel (`asynctasq:events` by default). Decode each MessagePack payload with `msgspec.msgpack.decode()`.
-
-## Queue Statistics
-
-Beyond events, AsyncTasQ provides APIs for historical queue statistics:
-
-```python
-from asynctasq import MonitoringService, DriverFactory, Config, RedisConfig
-
-async def get_stats():
-    config = Config(driver='redis', redis=RedisConfig(url='redis://localhost:6379'))
-    driver = DriverFactory.create('redis', config)
+async def main() -> None:
+    config = Config.get()
+    driver = DriverFactory.create(config.driver, config)
     await driver.connect()
+    try:
+        stats = await MonitoringService(driver, config=config).get_queue_stats("default")
+        print(f"{stats.name}: depth={stats.depth}, processing={stats.processing}")
+    finally:
+        await driver.disconnect()
 
-    monitoring = MonitoringService(driver)
 
-    # Get stats for a specific queue
-    queue_stats = await monitoring.get_queue_stats("default")
-    print(f"Queue depth: {queue_stats.depth}")
-    print(f"Processing: {queue_stats.processing}")
-    print(f"Completed total: {queue_stats.completed_total}")
-
-    # Get all queue stats
-    all_stats = await monitoring.get_all_queue_stats()
-
-    # Get global stats
-    global_stats = await monitoring.get_global_stats()
-    print(f"Total pending: {global_stats['pending']}")
-
-    # Get worker information
-    workers = await monitoring.get_worker_stats()
-    for worker in workers:
-        print(f"Worker {worker.worker_id}: {worker.tasks_processed} processed")
-
-    await driver.disconnect()
+if __name__ == "__main__":
+    run(main())
 ```
 
-**MonitoringService Methods:**
+Use `get_all_queue_stats()` or `get_global_stats()` for wider snapshots. RabbitMQ depth includes delayed tasks, and its processing count covers deliveries held by that driver instance. SQS counts are approximate. A zero historical counter may be a placeholder. Use heartbeat events for worker liveness across backends.
 
-### Queue Operations
-
-| Method                   | Description                                  | Returns            |
-| ------------------------ | -------------------------------------------- | ------------------ |
-| `get_queue_stats(queue)` | Get statistics for a specific queue          | `QueueStats`       |
-| `get_all_queue_stats()`  | Get statistics for all queues                | `list[QueueStats]` |
-| `get_all_queue_names()`  | Get list of all queue names                  | `list[str]`        |
-| `get_global_stats()`     | Get global task statistics across all queues | `dict[str, int]`   |
-
-**QueueStats Model:**
-
-```python
-@dataclass
-class QueueStats:
-    name: str                          # Queue name
-    depth: int                         # Pending tasks
-    processing: int                    # Currently running
-    completed_total: int               # Total completed tasks
-    failed_total: int                  # Total failed tasks
-    avg_duration_ms: float | None      # Average task duration
-    throughput_per_minute: float | None # Tasks processed per minute
-```
-
-### Worker Operations
-
-| Method               | Description                           | Returns            |
-| -------------------- | ------------------------------------- | ------------------ |
-| `get_worker_stats()` | Get statistics for all active workers | `list[WorkerInfo]` |
-
-**WorkerInfo Model:**
-
-```python
-@dataclass
-class WorkerInfo:
-    worker_id: str                     # Worker identifier
-    status: str                        # "active", "idle", "down"
-    current_task_id: str | None        # Currently processing task
-    tasks_processed: int               # Total tasks processed
-    uptime_seconds: int                # Worker uptime
-    last_heartbeat: datetime | None    # Last heartbeat timestamp
-    load_percentage: float             # Worker load (0.0-100.0)
-```
-
-### Task Operations
-
-| Method                                         | Description                                    | Returns                          |
-| ---------------------------------------------- | ---------------------------------------------- | -------------------------------- |
-| `get_running_tasks(limit, offset)`             | Get raw bytes of currently running tasks       | `list[tuple[bytes, str]]`        |
-| `get_running_task_infos(limit, offset)`        | Get currently running tasks as TaskInfo models | `list[TaskInfo]`                 |
-| `get_tasks(status, queue, limit, offset)`      | Get raw task data with pagination              | `tuple[list[tuple], int]`        |
-| `get_task_infos(status, queue, limit, offset)` | Get tasks as TaskInfo models with pagination   | `tuple[list[TaskInfo], int]`     |
-| `get_task_by_id(task_id)`                      | Get raw task data by ID                        | `tuple[bytes, str, str] \| None` |
-| `get_task_info_by_id(task_id)`                 | Get task as TaskInfo model by ID               | `TaskInfo \| None`               |
-| `retry_task(task_id)`                          | Retry a failed task                            | `bool`                           |
-| `delete_task(task_id)`                         | Delete a task                                  | `bool`                           |
-
-**TaskInfo Model:**
-
-```python
-@dataclass
-class TaskInfo:
-    id: str                            # Task UUID
-    name: str                          # Task class/function name
-    queue: str                         # Queue name
-    status: str                        # "pending", "running", "completed", "failed"
-    enqueued_at: datetime              # When task was enqueued
-    started_at: datetime | None        # When task started executing
-    completed_at: datetime | None      # When task completed
-    duration_ms: int | None            # Execution duration in milliseconds
-    worker_id: str | None              # Worker that processed the task
-    attempt: int                       # Current retry attempt (1-based)
-    max_attempts: int                  # Maximum retry attempts
-    args: list[Any] | None             # Task arguments
-    kwargs: dict[str, Any] | None      # Task keyword arguments
-    result: Any                        # Task result (if completed)
-    exception: str | None              # Exception message (if failed)
-    traceback: str | None              # Full traceback (if failed)
-    priority: int                      # Task priority
-    timeout_seconds: int | None        # Task timeout
-    tags: list[str] | None             # Task tags
-```
-
-**Example - Task Management:**
-
-```python
-from asynctasq import MonitoringService, TaskInfo
-
-async def manage_tasks(monitoring: MonitoringService):
-    # Get all pending tasks for a specific queue
-    task_infos, total_count = await monitoring.get_task_infos(
-        status="pending",
-        queue="default",
-        limit=10,
-        offset=0
-    )
-
-    for task in task_infos:
-        print(f"Task {task.id}: {task.name} (attempt {task.attempt}/{task.max_attempts})")
-
-    # Get specific task by ID
-    task = await monitoring.get_task_info_by_id("abc123-task-uuid")
-    if task and task.status == "failed":
-        # Retry failed task
-        success = await monitoring.retry_task(task.id)
-        print(f"Retry {'succeeded' if success else 'failed'}")
-
-    # Get currently running tasks
-    running_tasks = await monitoring.get_running_task_infos(limit=20)
-    print(f"Currently running: {len(running_tasks)} tasks")
-
-    # Delete completed tasks
-    success = await monitoring.delete_task("completed-task-uuid")
-```
-
-## Best Practices
-
-### Production Monitoring
-
-- **Enable event streaming** in production for observability
-- **Monitor queue sizes** and alert when they exceed thresholds
-- **Track worker health** via heartbeats and uptime
-- **Set up alerts** for failed tasks and high retry rates
-- **Use separate Redis** for events if you have high event volumes
-
-### Performance Considerations
-
-- Event emission has minimal overhead when disabled
-- Redis Pub/Sub scales horizontally with Redis clustering
-- Use connection pooling for high-throughput event consumption
-- Consider event sampling for very high-volume systems
-
-### Security
-
-- Use authentication for Redis if events contain sensitive data
-- Restrict access to monitoring dashboards
-- Encrypt event data in transit if required
-
-## Troubleshooting
-
-### Events Not Appearing
-
-1. Check `enable_event_emitter_redis` is `True`
-2. Verify Redis connectivity: `redis-cli ping`
-3. Confirm the correct channel name
-4. Check worker logs for emission errors
-
-### High Memory Usage
-
-- Reduce heartbeat frequency if not needed
-- Use event sampling for high-volume systems
-- Monitor Redis memory usage for event backlog
-
-### Missing Events
-
-- Ensure workers are started after configuration
-- Check for exceptions in worker logs
-- Verify emitter registration with `EventRegistry.get_all()`</content>
-<parameter name="filePath">/Users/adamrefaey/Code/asynctasq/docs/monitoring.md
+Redis and the SQL drivers support per-task inspection with `get_task_infos(queue=..., limit=..., offset=...)` and `get_task_info_by_id(task_id)`. For SQL dead-letter history, query the configured dead-letter table. SQL administrative operations such as `retry_task()` and `delete_task()` take database row IDs as decimal strings. Restrict these operations to authorized operators. Use the same signing key and serializer as the producer when inspecting signed task records. [Driver behavior](queue-drivers.md)

@@ -1,646 +1,117 @@
-# ORM Integrations
+# ORM integrations
 
-## Table of Contents
+The default MessagePack serializer encodes supported ORM instances as model references containing their primary key. The worker loads the referenced row using its own ORM configuration. Commit before dispatching and import the model modules on the worker. A task sees the data available at lookup time. Pass a plain ID and fetch it inside your task when missing rows, transaction boundaries, or relationship loading need application-specific handling.
 
-- [ORM Integrations](#orm-integrations)
-  - [Table of Contents](#table-of-contents)
-  - [How It Works](#how-it-works)
-  - [SQLAlchemy](#sqlalchemy)
-  - [Django ORM](#django-orm)
-  - [Tortoise ORM](#tortoise-orm)
-  - [Custom Type Support](#custom-type-support)
-
-AsyncTasQ automatically handles ORM model serialization and deserialization, reducing queue payload size and ensuring fresh data.
-
-## How It Works
-
-**Serialization (Dispatch):**
-
-1. ORM models detected during task serialization
-2. Converted to lightweight references: `{"__orm:sqlalchemy__": primary_key, "__orm_class__": "app.models.User"}`
-3. Only PK stored in queue (90%+ payload reduction)
-
-**Deserialization (Execution):**
-
-1. ORM references detected during task deserialization
-2. Models automatically fetched from database using PK
-3. Fresh data ensures consistency
-4. Multiple models fetched in parallel with `asyncio.gather()`
-
----
+Install the [ORM and queue extras](installation.md#extras) in both environments, plus the database adapter your ORM uses. An ORM database can be separate from the queue backend. Async decoding supports up to 1,024 references per task. For large batches, pass IDs and query them together.
 
 ## SQLAlchemy
 
-**Supports:** Both async and sync SQLAlchemy sessions
-
-**Installation:**
-
-```bash
-# With uv
-uv add "asynctasq[sqlalchemy]"
-
-# With pip
-pip install "asynctasq[sqlalchemy]"
-```
-
-**Requirements:**
-
-- SQLAlchemy >= 2.0.22
-- greenlet >= 3.0.0
-
-**Configuration:**
-
-Set the session factory **once** on your Base class. All models automatically inherit it - no per-model configuration needed!
-
-**For Development/Single Process:**
+For SQLAlchemy, configure a `sessionmaker` or `async_sessionmaker` on the model class or its declarative base. Install `asyncpg` for the `postgresql+asyncpg://` connection scheme, or the adapter for your database. Set `APP_DATABASE_URL` to the application database DSN.
 
 ```python
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+# myapp/models.py
+from os import environ
+
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+
+
+engine = create_async_engine(environ["APP_DATABASE_URL"], pool_pre_ping=True)
+Base._asynctasq_session_factory = async_sessionmaker(engine, expire_on_commit=False)
+```
+
+```python
+# myapp/tasks.py
 from asynctasq import task
 
-# Define your models
-class Base(DeclarativeBase):
-    pass
+from myapp.models import User
 
-class User(Base):
-    __tablename__ = 'users'
-    id: Mapped[int] = mapped_column(primary_key=True)
-    email: Mapped[str]
-    name: Mapped[str]
 
-# Setup async engine and session factory
-engine = create_async_engine(
-    'postgresql+asyncpg://user:pass@localhost/db',
-    pool_pre_ping=True,  # Verify connections are alive
-    pool_recycle=3600,   # Recycle connections after 1 hour
-)
-SessionFactory = async_sessionmaker(
-    engine,
-    class_=AsyncSession,
-    expire_on_commit=False  # Prevent lazy-load queries after commit
-)
-
-# Set session factory ONCE on Base class - all models inherit automatically!
-Base._asynctasq_session_factory = SessionFactory
-
-# Define task - no manual session management needed!
-@task(queue='users')
-async def send_welcome_email(user: User):
-    # User model automatically serialized as reference on dispatch
+@task(queue="users")
+async def greet_user(user: User | None) -> None:
+    if user is not None:
+        print(f"Hello, {user.name}!", flush=True)
 ```
 
-**For Production/Workers (Multiprocessing):**
+With the task and model imported in your async producer, load a committed row in a session and call `await greet_user(user).dispatch()`. The worker imports `myapp.tasks` and listens on `users`. The hook supports composite primary keys and closes its lookup session before handing the model to the task. Open a task-owned session for changes, lazy relationships, or additional queries.
 
-```python
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from asynctasq import task, create_worker_session_factory
-
-# Define your models
-class Base(DeclarativeBase):
-    pass
-
-class User(Base):
-    __tablename__ = 'users'
-    id: Mapped[int] = mapped_column(primary_key=True)
-    email: Mapped[str]
-    name: Mapped[str]
-
-# ✅ Use helper for worker processes (automatically uses NullPool)
-WorkerSessionFactory = create_worker_session_factory(
-    'postgresql+asyncpg://user:pass@localhost/db',
-    pool_pre_ping=True,
-)
-
-Base._asynctasq_session_factory = WorkerSessionFactory
-
-@task(queue='users')
-async def send_welcome_email(user: User):
-    # Safe for multiprocessing - NullPool prevents connection sharing issues
-
-    # Workers automatically create sessions from factory to fetch the model
-    print(f"Sending welcome email to {user.email}")
-    # User data is fresh from database
-
-# Dispatch task - simple and clean!
-async def main():
-    async with SessionFactory() as session:
-        user = await session.get(User, 1)
-        # Only user.id is serialized to queue
-        await send_welcome_email(user=user).dispatch()
-```
-
-**Alternative: Manual configuration** (for advanced users):
-
-```python
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
-from sqlalchemy.pool import NullPool
-
-# Worker engine with NullPool - creates new connection for each checkout
-# Avoids connection pool sharing across forked processes
-worker_engine = create_async_engine(
-    'postgresql+asyncpg://user:pass@localhost/db',
-    poolclass=NullPool,      # CRITICAL for multiprocessing safety
-    pool_pre_ping=True,      # Verify connections are alive
-)
-
-WorkerSessionFactory = async_sessionmaker(
-    worker_engine,
-    class_=AsyncSession,
-    expire_on_commit=False
-)
-```
-
-**Why NullPool?**
-- ✅ No connection pool = no fork() issues
-- ✅ Each worker safely manages its own connections
-- ✅ Production-tested pattern (Celery best practice)
-- ❌ Slightly higher connection overhead (acceptable for workers)
-
-**Alternative: Dispose engine after fork** (more complex):
-
-```python
-import os
-from sqlalchemy import event
-
-# Before workers fork
-@event.listens_for(worker_engine.sync_engine, "connect")
-def receive_connect(dbapi_conn, connection_record):
-    connection_record.info['pid'] = os.getpid()
-
-@event.listens_for(worker_engine.sync_engine, "checkout")
-def receive_checkout(dbapi_conn, connection_record, connection_proxy):
-    pid = os.getpid()
-    if connection_record.info['pid'] != pid:
-        connection_record.dbapi_connection = connection_proxy.dbapi_connection = None
-        raise Exception(
-            "Connection record belongs to pid %s, attempting to check out in pid %s"
-            % (connection_record.info['pid'], pid)
-        )
-```
-
-**Recommendation:** Use NullPool for simplicity and safety unless you have specific performance requirements.
-
-**Benefits:**
-- ✅ **Set once, works everywhere** - Configure Base class only
-- ✅ **All models inherit automatically** - No per-model registration
-- ✅ **Workers handle sessions** - Automatic session lifecycle management
-- ✅ **Cleaner code** - No manual session management in tasks
-- ✅ **Production-ready** - Follows Celery best practices for multiprocessing
-
-**Engine Cleanup:**
-
-If you want AsyncTasQ to handle disposing (cleaning up) the SQLAlchemy engine for you, pass your engine to `asynctasq.init()`:
-
-```python
-from asynctasq import init, RedisConfig
-
-# Pass your SQLAlchemy engine to AsyncTasQ for automatic cleanup
-init({
-    "driver": "redis",
-    "redis": RedisConfig(url="redis://localhost:6379"),
-    "sqlalchemy_engine": engine  # AsyncTasQ will dispose this on shutdown
-})
-```
-
-This prevents connection leaks and ensures graceful shutdown of database connections.
-
-**How It Works:**
-
-1. **Serialization (Dispatch):** ORM models are converted to lightweight references `{"__orm:sqlalchemy__": pk, "__orm_class__": "app.models.User"}` containing only the primary key
-2. **Deserialization (Execution):** Models are automatically fetched from database using the stored PK when the task executes
-3. **Session Management:** Workers automatically create sessions from `Base._asynctasq_session_factory` when fetching models
-
-**Features:**
-
-- ✅ **Simple setup** - One line on Base class
-- ✅ **Automatic inheritance** - All models get session access automatically
-- ✅ **Worker-friendly** - Workers create sessions on-demand from factory
-- ✅ **Fresh data** - Models fetched from database ensure consistency
-- ✅ **Efficient** - 90%+ payload reduction (only PK stored)
-- ✅ **Parallel fetching** - Multiple models fetched concurrently
-- ✅ **Multiprocessing-safe** - NullPool option for forked workers
-- ✅ **Production-ready** - Connection pool best practices included
-
-**Supports:**
-
-- Composite primary keys (returned as tuple)
-- Both async (`AsyncSession`) and sync (`Session`) sessions
-- Auto-detection of SQLAlchemy models via mapper inspection
-- Parallel fetching of multiple models with `asyncio.gather()`
-- Connection pool options (NullPool, QueuePool, etc.)
-- Production-grade pooling settings (`pool_pre_ping`, `pool_recycle`)
-
-**Production Deployment Checklist:**
-
-✅ **Use NullPool for multiprocessing workers** (prevents fork() issues)
-✅ **Set `pool_pre_ping=True`** (detect stale connections)
-✅ **Set `pool_recycle=3600`** (recycle connections hourly)
-✅ **Set `expire_on_commit=False`** (prevent lazy-load queries)
-✅ **Monitor connection pool metrics** (pool size, overflow, timeouts)
-✅ **Use separate engines for API vs workers** (different pool configs)
-✅ **Test with multiple worker processes** (verify no connection sharing)
-
-**Common Issues & Solutions:**
-
-| Issue             | Symptom                               | Solution                                            |
-| ----------------- | ------------------------------------- | --------------------------------------------------- |
-| Protocol errors   | `sslSocket error`, `connection reset` | Use NullPool for workers                            |
-| Stale connections | `connection terminated unexpectedly`  | Set `pool_pre_ping=True`                            |
-| Connection leaks  | Pool exhaustion, timeouts             | Verify sessions are closed, increase `max_overflow` |
-| Lazy-load errors  | `DetachedInstanceError` after commit  | Set `expire_on_commit=False`                        |
-| Fork issues       | Workers inherit parent connections    | Use NullPool or dispose engine after fork           |
-
----
+Create engines per process. In an embedding app, dispose the engine after its worker has drained. The AsyncTasQ runner disposes an async engine set in global config with `init({"sqlalchemy_engine": engine})`. For an async factory whose connections should be opened on each use, `create_worker_session_factory(dsn)` creates one with `NullPool`. [SQLAlchemy asyncio](https://docs.sqlalchemy.org/en/21/orm/extensions/asyncio.html)
 
 ## Django ORM
 
-**Supports:** Both async and sync Django ORM operations
-
-**Installation:**
-
-```bash
-# With uv
-uv add "asynctasq[django]"
-
-# With pip
-pip install "asynctasq[django]"
-```
-
-**Requirements:**
-
-- Django >= 5.0 (for full async support)
-- psycopg2-binary >= 2.9.9
-
-**Configuration:**
+Use the `django` extra and apply your application's migrations before starting workers. A standalone CLI worker needs `DJANGO_SETTINGS_MODULE` and a call to `django.setup()` before importing tasks that reference Django models. A bootstrap module can do both.
 
 ```python
-from django.db import models
-from asynctasq import task
+# myapp/worker_setup.py
+import os
 
-# Define your Django model
-class User(models.Model):
-    email = models.EmailField()
-    name = models.CharField(max_length=100)
+import django
 
-# Define task with Django model parameter
-@task(queue='users')
-async def send_welcome_email(user: User):
-    # Django model automatically serialized as reference
-    print(f"Sending welcome email to {user.email}")
-
-# Dispatch task
-async def main():
-    user = await User.objects.aget(id=1)  # Django 4.1+ async ORM methods
-    await send_welcome_email(user=user).dispatch()
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "myproject.settings")
+django.setup()
 ```
 
-**Supports:**
+Load the bootstrap module first, followed by the task module that imports the model definitions.
 
-- Django 4.1+ async ORM methods (`aget`, `acreate`, etc.)
-- Fallback to sync with executor for older Django versions
-- Uses `pk` property for primary key access
+```sh
+uv run python -m asynctasq worker --task-module myapp.worker_setup --task-module myapp.tasks --queues users
+```
 
----
+The hook loads the row via `Model.objects.aget(pk=...)`. Use Django's async query methods inside async tasks. Dispatch after the producer's transaction commits. [Django standalone setup](https://docs.djangoproject.com/en/stable/topics/settings/#calling-django-setup-is-required-for-standalone-django-usage) · [Async queries](https://docs.djangoproject.com/en/stable/topics/async/#queries-the-orm)
 
 ## Tortoise ORM
 
-**Supports:** Fully async Tortoise ORM with native asyncio support
+Use the `tortoise` extra. For a worker-managed context, set `ASYNCTASQ_TORTOISE_ORM` to a JSON object in `.env`. This example uses a local SQLite file and module names as strings.
 
-**Installation:**
-
-```bash
-# With uv
-uv add "asynctasq[tortoise]"
-
-# With pip
-pip install "asynctasq[tortoise]"
+```dotenv
+ASYNCTASQ_TASK_MODULES=["myapp.tasks"]
+ASYNCTASQ_TORTOISE_ORM={"db_url":"sqlite://app.sqlite3","modules":{"models":["myapp.models"]}}
 ```
 
-**Requirements:**
-
-- tortoise-orm >= 1.1.9
-- A database adapter such as asyncpg for PostgreSQL or asyncmy for MySQL
-
-**Key Features:**
-
-- ✅ **Native async** - Built on asyncio from the ground up
-- ✅ **Automatic serialization** - Models converted to lightweight references (PK only)
-- ✅ **Fresh data guarantee** - Models re-fetched from database in workers
-- ✅ **Two initialization modes** - Worker-managed or application-managed
-- ✅ **Connection management** - Proper connection lifecycle handling
-- ✅ **Multiple database support** - PostgreSQL, MySQL, SQLite
-- ✅ **Multiprocessing-safe** - Works with forked worker processes
-- ✅ **90%+ payload reduction** - Only primary keys stored in queue
-
-**Configuration:**
-
-AsyncTasQ supports two ways to use Tortoise ORM models in tasks:
-
-**Option 1: Automatic Initialization (Recommended for Production)**
-
-Pass `tortoise_config` to `init()`. The worker initializes a Tortoise context at startup, shares it with its tasks, and closes its connections after its tasks drain. Use importable module names as strings in the `modules` mapping.
-
-```python
-from tortoise import fields
-from tortoise.models import Model
-from asynctasq import init, task, RedisConfig
-
-# Define your Tortoise model
-class User(Model):
-    id = fields.IntField(pk=True)
-    email = fields.CharField(max_length=255, index=True)
-    name = fields.CharField(max_length=100)
-    created_at = fields.DatetimeField(auto_now_add=True)
-
-    class Meta:
-        table = "users"
-
-# Initialize AsyncTasQ with Tortoise auto-initialization
-init(
-    {
-        'driver': 'redis',
-        'redis': RedisConfig(url='redis://localhost:6379')
-    },
-    tortoise_config={
-        'db_url': 'postgres://user:pass@localhost/db',
-        'modules': {'models': ['app.models']},
-        # Optional: Connection pool configuration
-        'use_tz': True,
-        'timezone': 'UTC',
-    }
-)
-
-# The worker loads the referenced user before running the task
-@task(queue='users')
-async def send_welcome_email(user: User):
-    # Tortoise model automatically serialized as reference on dispatch
-    # Model auto-fetched from database when accessed in worker
-    # Connection automatically initialized using config from init()
-    print(f"Sending welcome email to {user.email}")
-    print(f"User created at: {user.created_at}")
-
-# Dispatch task
-async def main():
-    from tortoise import Tortoise
-
-    # Initialize Tortoise in dispatch context (your API/app)
-    await Tortoise.init(
-        db_url='postgres://user:pass@localhost/db',
-        modules={'models': ['app.models']}
-    )
-    await Tortoise.generate_schemas()  # Create tables if needed
-
-    # Fetch user and dispatch task
-    user = await User.get(id=1)
-    # Only user.id (PK) is serialized to queue - 90%+ payload reduction
-    await send_welcome_email(user=user).dispatch()
-
-    # Clean up
-    await Tortoise.close_connections()
+```sh
+uv run python -m asynctasq worker --queues users
 ```
 
-**Option 2: Application-managed Initialization**
+The worker attempts safe schema creation at startup, shares the Tortoise context with its tasks, and closes the connections after tasks drain. In a programmatic worker, set the same configuration through `Config(tortoise_orm=...)` or `init(tortoise_config=...)`.
 
-When embedding a worker, initialize Tortoise in the context that starts it. The application manages the lifetime of that context.
+For a database managed by your application, run migrations separately and start the worker inside an initialized Tortoise context. The application owns the connections in that case.
 
 ```python
-from asynctasq import Worker
+from os import environ
+
 from tortoise.context import TortoiseContext
 
+from asynctasq import Config, DriverFactory, Worker
 
-async def run_worker(driver):
-    async with TortoiseContext() as context:
-        await context.init(
-            db_url="postgres://user:pass@localhost/db",
-            modules={"models": ["app.models"]},
+
+async def run_worker() -> None:
+    config = Config(task_modules=("myapp.tasks",))
+    worker = Worker(DriverFactory.create(config.driver, config), queues=["users"], config=config)
+    async with TortoiseContext() as orm:
+        await orm.init(
+            db_url=environ["APP_DATABASE_URL"],
+            modules={"models": ["myapp.models"]},
         )
-        await Worker(queue_driver=driver).start(handle_signals=False)
+        await worker.start(handle_signals=False)
 ```
 
-**Advanced Features:**
+The producer needs an initialized ORM context when it queries models to dispatch. For process tasks, pass IDs and initialize database access within the child. [Tortoise ORM context migration guide](https://tortoise.github.io/migration_guide.html)
 
-```python
-from tortoise import fields
-from tortoise.models import Model
-from asynctasq import task
-import logging
+## Other supported values
 
-logger = logging.getLogger(__name__)
+The default serializer also handles `datetime`, `date`, `Decimal`, `UUID`, `set`, `frozenset`, and binary `bytes`.
 
-class Order(Model):
-    id = fields.IntField(pk=True)
-    user_id = fields.IntField()
-    total = fields.DecimalField(max_digits=10, decimal_places=2)
-    status = fields.CharField(max_length=50)
+For custom values, create a `MsgspecSerializer` in each process and use `serializer.register_hook()` to register the same `TypeHook` or `AsyncTypeHook`. Give each hook a unique `type_key` and include that key in its encoded mapping.
 
-    class Meta:
-        table = "orders"
-
-@task(queue='orders', max_attempts=5, retry_delay=120)
-async def process_order(order: Order):
-    """Process order with automatic model fetching and error handling."""
-    try:
-        # Model is automatically fetched fresh from database
-        logger.info(f"Processing order {order.id} with total ${order.total}")
-
-        # Perform business logic
-        order.status = 'processing'
-        await order.save()
-
-        # ... process payment, send notifications, etc.
-
-        order.status = 'completed'
-        await order.save()
-
-    except Exception as e:
-        logger.error(f"Order {order.id} processing failed: {e}")
-        order.status = 'failed'
-        await order.save()
-        raise  # Re-raise to trigger AsyncTasQ retry mechanism
-```
-
-**Multiple Models in One Task:**
-
-```python
-from tortoise.models import Model
-from tortoise import fields
-from asynctasq import task
-
-class User(Model):
-    id = fields.IntField(pk=True)
-    email = fields.CharField(max_length=255)
-
-class Product(Model):
-    id = fields.IntField(pk=True)
-    name = fields.CharField(max_length=255)
-    price = fields.DecimalField(max_digits=10, decimal_places=2)
-
-@task(queue='notifications')
-async def send_purchase_confirmation(user: User, product: Product, quantity: int):
-    """Both models are automatically serialized and fetched."""
-    # Models are fetched in parallel with asyncio.gather() for efficiency
-    print(f"Sending confirmation to {user.email}")
-    print(f"Product: {product.name} x {quantity}")
-    print(f"Total: ${product.price * quantity}")
-```
-
-**Connection Lifecycle Management:**
-
-For production deployments, properly manage Tortoise connections:
-
-```python
-from asynctasq import init, RedisConfig
-from tortoise import Tortoise
-
-# Initialize AsyncTasQ with Tortoise auto-initialization
-init(
-    {
-        'driver': 'redis',
-        'redis': RedisConfig(url='redis://localhost:6379'),
-    },
-    tortoise_config={
-        'db_url': 'postgres://user:pass@localhost/db?minsize=5&maxsize=20',
-        'modules': {'models': ['app.models']},
-        'use_tz': True,
-        'timezone': 'UTC',
-    }
-)
-
-# The worker shares this connection pool with its tasks.
-```
-
-**Supports:**
-
-- ✅ Full async operations with native asyncio support
-- ✅ Uses `pk` property for primary key access (works with any PK type)
-- ✅ Native Tortoise async methods (`get()`, `filter()`, `save()`, etc.)
-- ✅ **Automatic initialization** via `init(tortoise_config=...)` for seamless worker setup
-- ✅ **Lazy loading** - models fetched on-demand when accessed in workers
-- ✅ **Manual initialization** - initialize Tortoise before starting an embedded worker
-- ✅ **Multiple models** - pass multiple Tortoise models to a single task
-- ✅ **Parallel fetching** - multiple models fetched concurrently with `asyncio.gather()`
-- ✅ **Connection pooling** - efficient connection management with configurable pool sizes
-- ✅ **Multiprocessing-safe** - each worker process manages its own connections
-- ✅ **Foreign key support** - related models can be passed as task parameters
-- ✅ **UUID primary keys** - supports int, UUID, and composite primary keys
-- ✅ **Multiple databases** - PostgreSQL, MySQL, SQLite all supported
-
-**Production Deployment Checklist:**
-
-✅ **Use automatic initialization** via `init(tortoise_config=...)` for consistency
-✅ **Configure connection pools** - set appropriate `minsize` and `maxsize`
-✅ **Enable timezone support** - set `use_tz=True` and `timezone='UTC'`
-✅ **Add database indexes** - index foreign keys and frequently queried fields
-✅ **Monitor connection pool** - watch for connection exhaustion or timeouts
-✅ **Test with multiple workers** - verify no connection sharing issues
-✅ **Handle initialization errors** - log and retry if Tortoise init fails
-✅ **Set up health checks** - verify database connectivity in workers
-✅ **Use read replicas** - configure separate URLs for read-heavy tasks
-
-**Common Issues & Solutions:**
-
-| Issue                        | Symptom                                | Solution                                               |
-| ---------------------------- | -------------------------------------- | ------------------------------------------------------ |
-| Connection pool exhausted    | `asyncpg.exceptions.TooManyConnections` | Increase `maxsize` in connection config                |
-| Stale connections            | Random query failures                  | Enable connection validation or reduce idle timeout    |
-| Model not found              | `DoesNotExist` exception              | Ensure model still exists (may have been deleted)      |
-| Multiple initialization      | Tortoise warnings                      | Initialize Tortoise in the context that starts the worker       |
-| Foreign key issues           | Related models not loaded              | Use `prefetch_related()` or pass related models separately |
-| Timezone inconsistencies     | Datetime comparison errors             | Set `use_tz=True` and `timezone='UTC'`                 |
-| Module import errors         | Models not found                       | Verify `modules` config includes all model modules     |
-
-**Performance Optimization:**
-
-```python
-from tortoise.models import Model
-from tortoise import fields
-from asynctasq import task
-
-class Article(Model):
-    id = fields.IntField(pk=True)
-    title = fields.CharField(max_length=255)
-    author = fields.ForeignKeyField('models.User', related_name='articles')
-
-    class Meta:
-        table = "articles"
-        indexes = [("author_id", "created_at")]  # Composite index
-
-@task(queue='articles')
-async def publish_article(article: Article):
-    # Model is fetched with SELECT query
-    # Use prefetch_related in dispatch context to avoid N+1 queries
-    print(f"Publishing: {article.title}")
-
-    # Efficient bulk operations
-    await Article.filter(author_id=article.author_id).update(status='published')
-```
-
-**Testing with Tortoise ORM:**
-
-```python
-import pytest
-import pytest_asyncio
-from tortoise.context import tortoise_test_context
-
-
-@pytest_asyncio.fixture
-async def db():
-    async with tortoise_test_context(["app.models"]):
-        yield
-
-
-@pytest.mark.asyncio
-async def test_task_with_tortoise_model(db):
-    from app.models import User
-    from app.tasks import send_welcome_email
-
-    # Create test user
-    user = await User.create(email='test@example.com', name='Test User')
-
-    # Test task execution
-    task = send_welcome_email(user=user)
-    await task.run()
-
-    # Verify results
-    assert user.email == 'test@example.com'
-```
-
----
-
-## Custom Type Support
-
-In addition to ORM models, the serializer handles these Python types automatically:
-
-- `datetime` → ISO format string
-- `date` → ISO format string
-- `Decimal` → String representation
-- `UUID` → String representation
-- `set` → List (converted back to set on deserialization)
-- `bytes` → Binary encoding (efficient)
-
-**Example:**
-
-```python
-from datetime import datetime
-from decimal import Decimal
-from uuid import UUID
-
-@task
-async def process_order(
-    order_id: UUID,
-    created_at: datetime,
-    amount: Decimal,
-    tags: set[str]
-):
-    # All types automatically serialized and deserialized
-    print(f"Processing order {order_id} for ${amount}")
-```
-
----
-
-## See Also
-
-- **[Function-Based Tasks Examples](examples/function-based-tasks.md)** - Complete examples including ORM model usage patterns
-- **[Class-Based Tasks Examples](examples/class-based-tasks.md)** - Advanced ORM integration patterns with lifecycle hooks
-- **[Best Practices](best-practices.md)** - ORM-specific best practices and production deployment guidelines
+Pass the serializer to `Dispatcher(driver, serializer=serializer)` on the producer and to `Worker(queue_driver=driver, serializer=serializer)` on the worker. Submit tasks with `await dispatcher.dispatch(task)` to use the configured serializer. Manage the producer driver's connection in the application lifecycle. [Connection ownership](event-loop-integration.md#connection-ownership)

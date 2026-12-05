@@ -1,161 +1,83 @@
 # AsyncTasQ
 
 [![Tests](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/tests.svg)](https://github.com/adamrefaey/asynctasq/actions/workflows/ci.yml)
-[![Coverage](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/coverage.svg)](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/coverage.svg)
+[![Coverage](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/coverage.svg)](https://github.com/adamrefaey/asynctasq/actions/workflows/ci.yml)
 [![Python Version](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/python-version.svg)](https://www.python.org/downloads/)
 [![PyPI Version](https://img.shields.io/pypi/v/asynctasq)](https://pypi.org/project/asynctasq/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-A modern, async-first, type-safe task queue for Python. Built with asyncio, featuring 5 queue backends (Redis, PostgreSQL, MySQL, RabbitMQ, AWS SQS), automatic ORM serialization, and enterprise-grade reliability.
+AsyncTasQ is an asyncio task queue for Python 3.12 and later. Define tasks as functions or classes and run them in a worker backed by Redis, PostgreSQL, MySQL, RabbitMQ, or Amazon SQS.
 
-## Table of Contents
+- Run async I/O on the worker loop, blocking I/O in threads, and CPU-bound tasks in subprocesses.
+- Schedule delayed jobs and configure retries and failure handling.
+- Use FastAPI lifespan integration, ORM references for SQLAlchemy, Django, and Tortoise, and optional Redis Pub/Sub monitoring.
 
-- [AsyncTasQ](#asynctasq)
-  - [Table of Contents](#table-of-contents)
-  - [Quick Start](#quick-start)
-  - [Documentation](#documentation)
-  - [Why AsyncTasQ?](#why-asynctasq)
-  - [Key Features](#key-features)
-  - [Comparison with Alternatives](#comparison-with-alternatives)
-  - [Contributing](#contributing)
-  - [Roadmap](#roadmap)
-  - [License \& Support](#license--support)
+## Quick start
 
-## Quick Start
+Start a local Redis server on port 6379. [Redis installation](https://redis.io/docs/latest/install/install-stack/)
 
-```bash
-# Install with your preferred driver
+In a uv project, add AsyncTasQ with the command below. Run `uv init` first for a new project. With pip, install using `python -m pip install "asynctasq[redis]"`, then run the Python commands in that environment without the `uv run` prefix.
+
+```sh
 uv add "asynctasq[redis]"
-
-# Configure environment
-asynctasq publish  # Generate .env.example template
-cp .env.example .env  # Edit with your settings
 ```
 
-**Define and dispatch tasks:**
+Save a task in `app_tasks.py`. Both the producer and worker must be able to import this module.
 
 ```python
-# app_tasks.py
 from asynctasq import task
 
-@task
-async def send_email(to: str, subject: str):
-    print(f"Sending to {to}: {subject}")
-    return f"Email sent to {to}"
 
+@task
+async def greet(name: str) -> None:
+    print(f"Hello, {name}!", flush=True)
 ```
 
+Save the producer in `producer.py`.
+
 ```python
-# producer.py
 from asynctasq import init, run
-from app_tasks import send_email
 
-init()
+from app_tasks import greet
 
 
-async def main():
-    task_id = await send_email(to="user@example.com", subject="Welcome!").dispatch()
-    print(f"Task dispatched: {task_id}")
+async def main() -> None:
+    init()
+    task_id = await greet("Ada").dispatch()
+    print(f"Queued {task_id}")
+
 
 if __name__ == "__main__":
     run(main())
 ```
 
-**Run workers:**
+Start the worker from the project directory. It imports `app_tasks` before listening on `default`.
 
-```bash
-uv run asynctasq worker --task-module app_tasks --queues default
+```sh
+uv run python -m asynctasq worker --task-module app_tasks
 ```
 
-See the [full Quick Start guide](docs/examples/function-based-tasks.md) for complete examples with Redis setup, class-based tasks, and configuration chaining.
+Run the producer in a second terminal from the same directory. It prints a dispatch ID, and the worker prints the greeting.
+
+```sh
+uv run python producer.py
+```
+
+The example uses the default Redis URL, `redis://localhost:6379`. Run `uv run python -m asynctasq publish` to create an editable `.env.example`. [Environment variables](https://github.com/adamrefaey/asynctasq/blob/main/docs/environment-variables.md)
 
 ## Documentation
 
-- **[Installation](docs/installation.md)** – Installation instructions
-- **[Configuration](docs/configuration.md)** – Complete configuration guide
-- **[Environment Variables](docs/environment-variables.md)** – .env file support and configuration
-- **[Task Definitions](docs/task-definitions.md)** – Function-based and class-based tasks
-- **[Queue Drivers](docs/queue-drivers.md)** – Redis, PostgreSQL, MySQL, RabbitMQ, AWS SQS
-- **[Running Workers](docs/running-workers.md)** – CLI and programmatic workers
-- **[Monitoring](docs/monitoring.md)** – Event streaming and queue statistics
-- **[ORM Integrations](docs/orm-integrations.md)** – SQLAlchemy, Django, Tortoise
-- **[Framework Integrations](docs/framework-integrations.md)** – FastAPI integration
-- **[CLI Reference](docs/cli-reference.md)** – Command reference
-- **[Best Practices](docs/best-practices.md)** – Production guidelines
+| Topic | Guides |
+| --- | --- |
+| Setup | [Installation](https://github.com/adamrefaey/asynctasq/blob/main/docs/installation.md), [configuration](https://github.com/adamrefaey/asynctasq/blob/main/docs/configuration.md), [environment variables](https://github.com/adamrefaey/asynctasq/blob/main/docs/environment-variables.md), [queue drivers](https://github.com/adamrefaey/asynctasq/blob/main/docs/queue-drivers.md) |
+| Tasks | [Task definitions](https://github.com/adamrefaey/asynctasq/blob/main/docs/task-definitions.md), [function examples](https://github.com/adamrefaey/asynctasq/blob/main/docs/examples/function-based-tasks.md), [class examples](https://github.com/adamrefaey/asynctasq/blob/main/docs/examples/class-based-tasks.md) |
+| Workers | [Running workers](https://github.com/adamrefaey/asynctasq/blob/main/docs/running-workers.md), [CLI reference](https://github.com/adamrefaey/asynctasq/blob/main/docs/cli-reference.md), [event loops](https://github.com/adamrefaey/asynctasq/blob/main/docs/event-loop-integration.md) |
+| Integrations | [FastAPI](https://github.com/adamrefaey/asynctasq/blob/main/docs/framework-integrations.md), [ORMs](https://github.com/adamrefaey/asynctasq/blob/main/docs/orm-integrations.md), [monitoring](https://github.com/adamrefaey/asynctasq/blob/main/docs/monitoring.md) |
+| Production | [Deployment practices](https://github.com/adamrefaey/asynctasq/blob/main/docs/best-practices.md), [retries and failures](https://github.com/adamrefaey/asynctasq/blob/main/docs/error-handling-architecture.md) |
 
-**Examples:**
-- [Function-Based Tasks](docs/examples/function-based-tasks.md)
-- [Class-Based Tasks](docs/examples/class-based-tasks.md)
-
-## Why AsyncTasQ?
-
-**True async-first architecture** – Built with asyncio from the ground up, not retrofitted onto sync foundations like Celery/RQ. Four execution modes (async I/O, sync I/O, async CPU, sync CPU) for optimal performance.
-
-**Intelligent serialization** – Automatic ORM model handling (SQLAlchemy, Django, Tortoise) with msgpack encoding reduces payloads by 90%+. Pass models directly as task arguments.
-
-**Enterprise reliability** – ACID guarantees (PostgreSQL/MySQL), dead-letter queues, crash recovery via visibility timeouts, graceful shutdown, and real-time event streaming.
-
-**Zero vendor lock-in** – 5 production backends (Redis, PostgreSQL, MySQL, RabbitMQ, AWS SQS) with identical API. Switch drivers with one config line.
-
-**Developer experience** – Type-safe and IDE support, elegant Laravel-inspired API, method chaining, beautiful Rich-formatted output, and first-class FastAPI integration.
-
-## Key Features
-
-- ✅ **Async-first** with native asyncio throughout
-- ✅ **5 queue backends**: Redis, PostgreSQL, MySQL, RabbitMQ, AWS SQS
-- ✅ **Type-safe** with full type hints and IDE support
-- ✅ **4 execution modes**: async I/O, sync I/O (threads), CPU-bound (processes)
-- ✅ **ORM integration**: Auto-serialization for SQLAlchemy, Django, Tortoise
-- ✅ **msgpack serialization**: 2-3x faster than JSON
-- ✅ **ACID guarantees** (PostgreSQL/MySQL)
-- ✅ **Dead-letter queues** for failed task inspection
-- ✅ **Environment & .env file support**
-- ✅ **FastAPI integration** with lifecycle management
-- ✅ **Real-time event streaming** via Redis Pub/Sub
-- ✅ **Beautiful console output** with Rich formatting
-- ✅ **Graceful shutdown** with signal handlers
-- ✅ **Configurable retries** with custom logic hooks
-
-## Comparison with Alternatives
-
-AsyncTasQ differentiates itself with **true async-first architecture**, **ORM auto-serialization**, **5 production backends** (Redis, PostgreSQL, MySQL, RabbitMQ, SQS), **ACID guarantees**, and **dead-letter queues**.
-
-| Feature                    | AsyncTasQ                         | Celery     | ARQ      | Dramatiq  | RQ       | Huey      |
-| -------------------------- | --------------------------------- | ---------- | -------- | --------- | -------- | --------- |
-| **Async**                  | ✅ Native                          | ❌ No       | ✅ Yes    | ⚠️ Limited | ❌ No     | ⚠️ Limited |
-| **Type Safety**            | ✅ Full type hints and IDE support | ⚠️ External | ✅ Yes    | ✅ Yes     | ✅ Yes    | ⚠️ Limited |
-| **Backends**               | 5                                 | 3          | 1        | 2         | 1        | 4         |
-| **ORM Auto-serialization** | ✅ Yes                             | ❌ No       | ❌ No     | ❌ No      | ❌ No     | ❌ No      |
-| **ACID**                   | ✅ Yes                             | ❌ No       | ❌ No     | ❌ No      | ❌ No     | ❌ No      |
-| **DLQ**                    | ✅ Built-in                        | ⚠️ Manual   | ❌ No     | ✅ Yes     | ❌ No     | ❌ No      |
-| **FastAPI**                | ✅ Native                          | ⚠️ Manual   | ⚠️ Manual | ⚠️ Manual  | ⚠️ Manual | ⚠️ Manual  |
-
-**Choose AsyncTasQ for:** Modern async apps (FastAPI, aiohttp), type-safe codebases, automatic ORM handling, enterprise ACID requirements, multi-backend flexibility.
-
-**Choose alternatives for:** Mature ecosystems with many plugins (Celery), cron scheduling (Huey, ARQ), simple sync applications (RQ), or existing large codebases.
+Upgrading from 1.x? Review the [v2.0.0 breaking changes and upgrade steps](https://github.com/adamrefaey/asynctasq/releases/tag/v2.0.0) before deploying new producers and workers.
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and development workflow:
+See the [contributor guide](https://github.com/adamrefaey/asynctasq/blob/main/CONTRIBUTING.md) for development setup and testing. Report bugs and request features in [GitHub Issues](https://github.com/adamrefaey/asynctasq/issues).
 
-```bash
-just init        # One-line setup with deps and hooks
-just docker-up   # Start Redis, PostgreSQL, MySQL, RabbitMQ, LocalStack
-just test        # Run all tests (or just test-unit / just test-integration)
-just ci          # Full CI suite locally
-```
-
-## Roadmap
-
-- [ ] SQLite & Oracle drivers
-- [ ] Task chaining & workflows
-- [ ] Rate limiting & task priority
-- [ ] Scheduled/cron tasks
-
-## License & Support
-
-MIT License – see [LICENSE](LICENSE).
-
-**Links:** [Repository](https://github.com/adamrefaey/asynctasq) • [Issues](https://github.com/adamrefaey/asynctasq/issues) • [Discussions](https://github.com/adamrefaey/asynctasq/discussions)
-
-Built with ❤️ by [Adam Refaey](https://github.com/adamrefaey)
+AsyncTasQ is maintained by [Adam Refaey](https://github.com/adamrefaey) and licensed under the [MIT License](https://github.com/adamrefaey/asynctasq/blob/main/LICENSE).

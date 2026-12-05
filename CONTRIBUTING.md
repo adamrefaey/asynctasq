@@ -1,231 +1,49 @@
 # Contributing to AsyncTasQ
 
-Thank you for your interest in contributing to AsyncTasQ! We welcome contributions from the community.
+Use Python 3.12 or later, [uv](https://docs.astral.sh/uv/getting-started/installation/), and [just](https://github.com/casey/just). Integration tests also need Docker with the Compose plugin.
 
-## Getting Started
+## Set up your checkout
 
-1. **Fork the repository** on GitHub
-2. **Clone your fork:**
-   ```bash
-   git clone https://github.com/yourusername/asynctasq.git
-   cd asynctasq
-   ```
-3. **Install uv** (if not already installed):
-   ```bash
-   curl -LsSf https://astral.sh/uv/install.sh | sh
-   ```
-4. **Install dependencies:**
-   ```bash
-   uv sync --all-extras --group dev
-   ```
-5. **Set up pre-commit hooks:**
-   ```bash
-   uv run pre-commit install
-   ```
+Fork and clone the repository, then run the following from the root.
 
-## Development Workflow
-
-### Running Tests
-
-We use `pytest` for testing with markers to distinguish test types:
-
-```bash
-# Run all tests
-uv run pytest
-
-# Run only unit tests (fast, no external dependencies)
-uv run pytest -m unit
-
-# Run only integration tests (requires Docker services)
-uv run pytest -m integration
-
-# Run tests with coverage report
-uv run pytest --cov=asynctasq --cov-branch --cov-report=term-missing --cov-report=html
-
-# Run a specific test file
-uv run pytest tests/unit/core/test_task.py
-
-# Run tests matching a pattern
-uv run pytest -k "test_dispatch"
+```sh
+uv sync --locked --all-extras --group dev
+uv run --locked --all-extras pre-commit install
 ```
 
-**Test Markers:**
+On Windows ARM64, follow the [release workflow's](.github/workflows/release-checks.yml) sync and check commands. It skips `psycopg2-binary` on that runner and tests Django database integration on Linux.
 
-- `@pytest.mark.unit` - Unit tests (no external dependencies)
-- `@pytest.mark.integration` - Integration tests (require Docker services)
+## Run checks and tests
 
-### Integration Tests with Docker
-
-Integration tests use Docker services for Redis, PostgreSQL, MySQL, RabbitMQ, and Moto for SQS.
-
-```bash
-# Start Docker services
-docker compose -f tests/infrastructure/docker-compose.yml up --wait
-
-# Run integration tests
-uv run --locked --all-extras python -m pytest tests/integration
-
-# Stop Docker services
-docker compose -f tests/infrastructure/docker-compose.yml down
+```sh
+just check
+uv run --locked --all-extras python -m pytest tests/unit -o addopts='' -q
+uv run --locked --all-extras python -m pytest tests/unit/core/test_dispatcher.py -o addopts='' -q
 ```
 
-**Available Services:**
+`just check` formats and fixes lint issues, then runs Pyright. Review any changes it makes. Tests use pytest's strict asyncio mode. Unit tests can run without broker services.
 
-- Redis: `localhost:6379`
-- PostgreSQL: `localhost:5432` (user: `test`, password: `test`, db: `test_db`)
-- MySQL: `localhost:3306` (user: `test`, password: `test`, db: `test_db`)
-- RabbitMQ on `localhost:5672`
-- Moto (SQS) on `localhost:4566`
+See the [test infrastructure guide](tests/infrastructure/README.md) for the complete integration setup. With those services running, run the full local CI recipe and pre-commit checks before committing.
 
-### Release checks
-
-Run **Release checks** from the repository's Actions tab to validate a branch or tag. Release tag pushes run the same checks against the distributions prepared for publishing. Both package indexes wait for the matrix to pass.
-
-The matrix covers Linux x64 and arm64, macOS arm64, and Windows x64 and arm64 on Python 3.12 and 3.15. Each runner checks the base wheel, the accelerated wheel install, and the unit suite on the platform's accelerator. The Linux jobs also run the queue and ORM integration tests with Docker services.
-
-### Code Quality
-
-We use `ruff` for linting and formatting, and `pyright` for type checking:
-
-```bash
-# Format code
-uv run ruff format .
-
-# Check code style
-uv run ruff check .
-
-# Auto-fix linting issues
-uv run ruff check --fix .
-
-# Type checking
-uv run pyright
+```sh
+just ci
+uv run --locked --all-extras pre-commit run --all-files
 ```
 
-**Code Style Guidelines:**
+## Submit a change
 
-- Line length: 100 characters
-- Target Python version: 3.11+
-- We use `ruff` with strict linting rules (pycodestyle, pyflakes, isort, flake8-bugbear, etc.)
+- Work on a branch and keep each pull request focused.
+- Add regression coverage for behavior changes. Use integration tests to verify real broker or ORM behavior where relevant.
+- Update affected guides and run changed examples against the implementation.
+- Describe the change, verification, and any upgrade actions in the pull request. Use an informative commit message.
+- Follow the [Code of Conduct](CODE_OF_CONDUCT.md). Contributions use the project's [MIT License](LICENSE).
 
-### Using Just Commands
+Queue backends implement [`BaseDriver`](src/asynctasq/drivers/base_driver.py) and are selected by [`DriverFactory`](src/asynctasq/core/driver_factory.py). ORM serializers live in the [ORM hook package](src/asynctasq/serializers/hooks/orm). Tests are organized by feature under [`tests/unit`](tests/unit) and [`tests/integration`](tests/integration).
 
-We provide a `justfile` with convenient commands:
+## Release checks
 
-```bash
-# Run all tests
-just test
+Manually run [Release checks](https://github.com/adamrefaey/asynctasq/actions/workflows/release-checks.yml) to validate a branch or tag. It checks the base wheel, the `fast-loop` extra, and unit tests on Linux x64 and ARM64, macOS ARM64, and Windows x64 and ARM64, using the Python versions in the [matrix](.github/workflows/release-checks.yml). Linux jobs also run the integration suite.
 
-# Run unit tests only
-just test-unit
+Pushing a `vX.Y.Z` tag invokes the [publishing workflow](.github/workflows/publish-pypi.yml). Tag a commit in `main` history with the matching version in `pyproject.toml`. The workflow checks the built artifacts and runs the release matrix before publishing to TestPyPI and then PyPI.
 
-# Run integration tests (starts Docker automatically)
-just test-integration-docker
-
-# Run tests with coverage
-just test-cov
-
-# Clean cache files
-just clean
-```
-
-## Making Changes
-
-1. **Create a new branch:**
-
-   ```bash
-   git checkout -b feature/your-feature-name
-   # or
-   git checkout -b fix/your-bug-fix
-   ```
-
-2. **Make your changes** following our code style guidelines
-
-3. **Add tests** for your changes:
-
-   - Unit tests for core logic
-   - Integration tests for driver-specific functionality
-   - Ensure tests pass: `uv run pytest`
-
-4. **Run code quality checks:**
-
-   ```bash
-   uv run ruff format .
-   uv run ruff check .
-   uv run pyright
-   ```
-
-5. **Commit your changes:**
-
-   ```bash
-   git commit -m "Add feature: clear description of your changes"
-   ```
-
-6. **Push to your fork:**
-
-   ```bash
-   git push origin feature/your-feature-name
-   ```
-
-7. **Create a pull request** on GitHub
-
-## Pull Request Guidelines
-
-- **Write clear, descriptive commit messages** following conventional commits format
-- **Include tests** for new features and bug fixes
-- **Update documentation** as needed (README, docstrings, etc.)
-- **Ensure all CI checks pass** (tests, linting, type checking)
-- **Reference related issues** in your PR description (e.g., "Fixes #123")
-- **Keep PRs focused** - one feature or fix per PR
-- **Add examples** if introducing new functionality
-
-## Code Review Process
-
-1. A maintainer will review your PR
-2. Address any feedback or requested changes
-3. Once approved, your PR will be merged
-
-We aim to review PRs within 48 hours. If you haven't received feedback after a week, feel free to ping us.
-
-## Development Tips
-
-### Project Structure
-
-- `src/asynctasq/` - Main source code
-- `tests/unit/` - Unit tests (no external dependencies)
-- `tests/integration/` - Integration tests (require Docker services)
-- `tests/infrastructure/` - Docker Compose configuration for test services
-
-### Adding New Drivers
-
-If you're adding a new queue driver:
-
-1. Create driver class in `src/asynctasq/drivers/`
-2. Inherit from `BaseDriver`
-3. Implement required methods: `connect()`, `disconnect()`, `enqueue()`, `dequeue()`, etc.
-4. Add unit tests in `tests/unit/drivers/`
-5. Add integration tests in `tests/integration/drivers/`
-6. Update `DriverFactory` to support the new driver
-7. Update documentation
-
-### Adding New ORM Support
-
-If you're adding support for a new ORM:
-
-1. Extend `OrmHandler` in `src/asynctasq/serializers/orm_handler.py`
-2. Add detection logic for the ORM model type
-3. Implement serialization (model → reference)
-4. Implement deserialization (reference → model)
-5. Add integration tests with the ORM
-6. Update documentation
-
-## Questions?
-
-Feel free to:
-
-- Open an issue for questions or concerns
-- Start a discussion in GitHub Discussions
-- Reach out to maintainers
-
-## License
-
-By contributing, you agree that your contributions will be licensed under the MIT License.
+Configure a Trusted Publisher for `publish-pypi.yml` on each index. Use project `asynctasq-test` and GitHub environment `testpypi` on TestPyPI, and project `asynctasq` and environment `pypi` on PyPI. The repository and workflow settings must match the repository running the workflow. [Trusted Publishing setup](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)

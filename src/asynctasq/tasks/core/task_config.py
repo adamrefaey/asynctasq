@@ -16,8 +16,7 @@ if TYPE_CHECKING:
 class TaskConfig(TypedDict, total=False):
     """Type-safe task configuration dictionary.
 
-    Use this for configuring task execution parameters in task classes.
-    All fields are optional (NotRequired) with sensible defaults.
+    Set these optional fields in a task class's config dictionary.
 
     Examples
     --------
@@ -38,7 +37,6 @@ class TaskConfig(TypedDict, total=False):
     ...         "max_attempts": 3,
     ...         "retry_delay": 120,
     ...         "timeout": 600,
-    ...         "correlation_id": "data-pipeline-v1",
     ...     }
 
     Attributes
@@ -46,26 +44,24 @@ class TaskConfig(TypedDict, total=False):
     queue : str, optional
         Queue name for task dispatch (default: "default")
     max_attempts : int, optional
-        Maximum retry attempts including initial execution (default: 3)
+        Maximum total attempts including initial execution (default: 3)
     retry_delay : int, optional
-        Seconds to wait between retry attempts (default: 60)
+        Base retry delay in seconds (default: 60)
     timeout : int | None, optional
-        Task execution timeout in seconds, None for no timeout (default: None)
+        Seconds before the worker requests cancellation (default: None)
     visibility_timeout : int, optional
-        Crash recovery timeout - seconds a task is invisible before auto-recovery (default: 300)
-        Used by PostgreSQL, MySQL, and SQS drivers for handling worker crashes
+        Delivery lease in seconds for Redis, PostgreSQL, MySQL, and SQS (default: 3600)
     driver : DriverType | BaseDriver | None, optional
         Optional driver override for routing this task to a specific backend (default: None)
     correlation_id : str | None, optional
-        Optional correlation ID for distributed tracing and request tracking (default: None)
+        Optional local correlation value (default: None). Pass a task argument
+        to carry a correlation ID to the worker.
 
     Notes
     -----
-    - All configuration values can be overridden at runtime using method chaining
-    - The configuration is merged with defaults during task initialization
-    - driver allows routing specific tasks to different queue backends
-    - correlation_id is useful for tracking related tasks across distributed systems
-    - visibility_timeout should be 2-3x the expected task duration for optimal crash recovery
+    Queue name, attempt limit, retry delay, and both timeouts can also be set
+    through method chaining. Set the visibility timeout above expected
+    execution and settlement time.
     """
 
     queue: NotRequired[str]
