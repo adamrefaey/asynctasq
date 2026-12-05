@@ -5,10 +5,16 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import UUID
 import warnings
 
+from asynctasq.serializers.base_serializer import InvalidTaskPayload
+
 from .base import BaseOrmHook
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Mapper, Session
 
 # Setup library logger with NullHandler (best practice for libraries)
 logger = logging.getLogger(__name__)
@@ -22,12 +28,50 @@ _PARENT_PID = os.getpid()
 # =============================================================================
 
 try:
-    from sqlalchemy.orm import DeclarativeBase
-
-    SQLALCHEMY_AVAILABLE = True
+    import sqlalchemy.orm
 except ImportError:
-    SQLALCHEMY_AVAILABLE = False
-    DeclarativeBase = None  # type: ignore[assignment, misc]
+    sqlalchemy = None  # type: ignore[assignment]
+
+SQLALCHEMY_AVAILABLE = sqlalchemy is not None
+
+
+def is_mapped_class(model_class: type) -> bool:
+    """Check whether a class has its own SQLAlchemy mapper."""
+    if sqlalchemy is None:
+        return False
+    mapper = vars(model_class).get("__mapper__")
+    return isinstance(mapper, sqlalchemy.orm.Mapper) and mapper.class_ is model_class
+
+
+def _restore_legacy_uuid_key(session: Session, mapper: Mapper[Any], pk: Any) -> Any:
+    """Restore UUIDs using the primary-key types for the session's dialect."""
+    if sqlalchemy is None:
+        return pk
+
+    scalar = isinstance(pk, str)
+    values = (pk,) if scalar else pk
+    if len(mapper.primary_key) != len(values):
+        return pk
+
+    dialect = session.get_bind(mapper=mapper).dialect
+    restored: list[Any] | None = None
+    for index, (column, value) in enumerate(zip(mapper.primary_key, values, strict=True)):
+        if not isinstance(value, str):
+            continue
+        column_type = column.type.dialect_impl(dialect)
+        if not isinstance(column_type, sqlalchemy.Uuid) or not column_type.as_uuid:
+            continue
+        try:
+            identifier = UUID(value)
+        except ValueError as exc:
+            raise InvalidTaskPayload("Invalid SQLAlchemy UUID primary key") from exc
+        if restored is None:
+            restored = list(values)
+        restored[index] = identifier
+
+    if restored is None:
+        return pk
+    return restored[0] if scalar else tuple(restored)
 
 
 # =============================================================================
@@ -61,43 +105,23 @@ class SqlalchemyOrmHook(BaseOrmHook):
     priority = 100  # High priority for ORM detection
 
     def can_encode(self, obj: Any) -> bool:
-        """Check if object is a SQLAlchemy model."""
-        if not SQLALCHEMY_AVAILABLE:
-            return False
-        try:
-            from sqlalchemy import inspect as sqlalchemy_inspect
-
-            return (
-                hasattr(obj, "__mapper__")
-                or (DeclarativeBase is not None and isinstance(obj, DeclarativeBase))
-                or sqlalchemy_inspect(obj, raiseerr=False) is not None
-            )
-        except Exception:
-            return False
+        """Check if the object is an instance of a mapped SQLAlchemy class."""
+        return SQLALCHEMY_AVAILABLE and is_mapped_class(type(obj))
 
     def _get_model_pk(self, obj: Any) -> Any:
         """Extract primary key from SQLAlchemy model."""
-        if not SQLALCHEMY_AVAILABLE:
+        if not SQLALCHEMY_AVAILABLE or sqlalchemy is None:
             raise ImportError("SQLAlchemy is not installed")
 
-        from sqlalchemy import inspect as sqlalchemy_inspect
-
-        mapper = sqlalchemy_inspect(obj.__class__)
-        pk_columns = mapper.primary_key
-
-        if len(pk_columns) == 1:
-            return getattr(obj, pk_columns[0].name)
-        else:
-            # Composite primary key - return tuple
-            return tuple(getattr(obj, col.name) for col in pk_columns)
+        state = sqlalchemy.inspect(obj)
+        # Use the persisted key without refreshing expired attributes.
+        primary_key = state.identity or state.mapper.primary_key_from_instance(obj)
+        return primary_key[0] if len(primary_key) == 1 else primary_key
 
     def is_model_class(self, model_class: type) -> bool:
-        if not SQLALCHEMY_AVAILABLE:
+        if not SQLALCHEMY_AVAILABLE or sqlalchemy is None:
             return False
-        from sqlalchemy import inspect as sqlalchemy_inspect
-        from sqlalchemy.orm import Mapper
-
-        return isinstance(sqlalchemy_inspect(model_class, raiseerr=False), Mapper)
+        return isinstance(sqlalchemy.inspect(model_class, raiseerr=False), sqlalchemy.orm.Mapper)
 
     async def _fetch_model(self, model_class: type, pk: Any) -> Any:
         """Fetch SQLAlchemy model from database using session factory.
@@ -112,8 +136,14 @@ class SqlalchemyOrmHook(BaseOrmHook):
 
         See: https://docs.sqlalchemy.org/en/20/core/pooling.html#using-connection-pools-with-multiprocessing
         """
-        if not SQLALCHEMY_AVAILABLE:
+        if not SQLALCHEMY_AVAILABLE or sqlalchemy is None:
             raise ImportError("SQLAlchemy is not installed")
+
+        has_text_key = isinstance(pk, str) or (
+            isinstance(pk, (list, tuple)) and any(isinstance(value, str) for value in pk)
+        )
+        inspected = sqlalchemy.inspect(model_class, raiseerr=False) if has_text_key else None
+        mapper = inspected if isinstance(inspected, sqlalchemy.orm.Mapper) else None
 
         # Detect if we're in a forked process (worker)
         current_pid = os.getpid()
@@ -180,7 +210,10 @@ class SqlalchemyOrmHook(BaseOrmHook):
                         )
 
                 async with session_factory() as session:
-                    result = await session.get(model_class, pk)
+                    key = pk
+                    if mapper is not None:
+                        key = await session.run_sync(_restore_legacy_uuid_key, mapper, pk)
+                    result = await session.get(model_class, key)
                     if result is None:
                         logger.warning(
                             "Model not found",
@@ -208,7 +241,12 @@ class SqlalchemyOrmHook(BaseOrmHook):
 
                 def _fetch_sync() -> Any:
                     with session_factory() as session:
-                        return session.get(model_class, pk)
+                        key = (
+                            _restore_legacy_uuid_key(session, mapper, pk)
+                            if mapper is not None
+                            else pk
+                        )
+                        return session.get(model_class, key)
 
                 result = await loop.run_in_executor(None, _fetch_sync)
                 if result is None:

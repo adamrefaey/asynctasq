@@ -3,11 +3,15 @@
 Tests all data types, custom type handling, ORM models, and edge cases.
 """
 
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any
+from enum import Enum
+from typing import Any, Self
 from uuid import UUID, uuid4
 
+from msgspec import msgpack
 import pytest
 
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
@@ -359,6 +363,49 @@ class TestMsgspecSerializerEdgeCases:
     @pytest.fixture
     def serializer(self) -> MsgspecSerializer:
         return MsgspecSerializer()
+
+    def test_dataclass_wrappers_preserve_native_views(self, serializer: MsgspecSerializer) -> None:
+        class ReorderedTuple(tuple[int, ...]):
+            def __iter__(self) -> Iterator[int]:
+                return reversed(self)
+
+        @dataclass
+        class ColorData:
+            label: str
+
+        class Color(ColorData, Enum):
+            RED = ("red",)
+
+            def __new__(cls, _label: str) -> Self:
+                member = object.__new__(cls)
+                member._value_ = 1
+                return member
+
+        @dataclass
+        class Wrapper:
+            value: object
+
+            @property
+            def __dict__(self) -> dict[str, object]:  # pyright: ignore[reportIncompatibleVariableOverride]
+                return {"value": "application view"}
+
+        @dataclass
+        class FieldView:
+            visible: str
+            omitted: str
+
+            def __getattribute__(self, name: str) -> Any:
+                if name == "__dataclass_fields__":
+                    return {"visible": type(self).__dataclass_fields__["visible"]}
+                return super().__getattribute__(name)
+
+        data = {
+            "tuple": Wrapper(ReorderedTuple((1, 2, 3))),
+            "enum": Wrapper(Color.RED),
+            "field_view": FieldView("public", "internal"),
+        }
+
+        assert serializer.serialize(data) == msgpack.encode(data)
 
     @pytest.mark.asyncio
     async def test_serialize_empty_dict(self, serializer: MsgspecSerializer) -> None:

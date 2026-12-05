@@ -3,17 +3,176 @@
 Testing Strategy:
 - pytest 9.0.1 with asyncio_mode="strict" (explicit @mark.asyncio decorators required)
 - AAA pattern (Arrange, Act, Assert)
-- Mock SQLAlchemy objects to avoid requiring actual SQLAlchemy installation
+- Use mocks for hook behavior and in-memory SQLite for the task round trip
 - Test hook functionality and utility functions
 """
 
-from typing import Any
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID, uuid4
 
-from pytest import fixture, mark, raises, warns
+from msgspec import UNSET, UnsetType, msgpack
+from pytest import MonkeyPatch, fixture, mark, raises, warns
+from sqlalchemy import Uuid, create_engine
 from sqlalchemy.exc import NoInspectionAvailable
+from sqlalchemy.orm import DeclarativeBase, Mapped, MappedAsDataclass, mapped_column, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from asynctasq.serializers.hooks import SqlalchemyOrmHook
+from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
+from asynctasq.tasks import task
+from asynctasq.tasks.services.serializer import TaskSerializer
+
+
+class DataclassBase(MappedAsDataclass, DeclarativeBase):
+    pass
+
+
+class MappedDataclassUser(DataclassBase):
+    __tablename__ = "mapped_dataclass_users"
+
+    id: Mapped[UUID] = mapped_column(
+        "user_id", Uuid(as_uuid=False).with_variant(Uuid(), "sqlite"), primary_key=True
+    )
+    name: Mapped[str]
+
+
+class OrmBase(DeclarativeBase):
+    metadata = DataclassBase.metadata
+
+
+class OrmUser(OrmBase):
+    __tablename__ = "orm_users"
+
+    tenant: Mapped[str] = mapped_column(
+        Uuid().with_variant(Uuid(as_uuid=False), "sqlite"), primary_key=True
+    )
+    id: Mapped[UUID] = mapped_column("user_id", primary_key=True)
+    name: Mapped[str]
+
+
+@dataclass(frozen=True, slots=True)
+class UserBatch:
+    users: list[MappedDataclassUser | OrmUser]
+    request_id: UUID
+    cursor: str | UnsetType = UNSET
+
+
+@task
+async def receive_mapped_user(*, argument: Any) -> Any:
+    return argument
+
+
+@mark.unit
+@mark.asyncio
+@mark.parametrize("wrapped", [False, True], ids=["list", "dataclass-wrapper"])
+@mark.parametrize(
+    "model_class", [MappedDataclassUser, OrmUser], ids=["mapped-dataclass", "ordinary"]
+)
+async def test_sqlalchemy_task_round_trip(
+    monkeypatch: MonkeyPatch, wrapped: bool, model_class: type[MappedDataclassUser | OrmUser]
+) -> None:
+    """Load models from typed keys and from the legacy UUID-string format."""
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    try:
+        DataclassBase.metadata.create_all(engine)
+        sessions = sessionmaker(binds={model_class: engine})
+        monkeypatch.setattr(model_class, "_asynctasq_session_factory", sessions, raising=False)
+        user_id = uuid4()
+        if model_class is OrmUser:
+            tenant = str(uuid4())
+            user = OrmUser(tenant=tenant, id=user_id, name="Queued name")
+            primary_key = [tenant, user_id]
+        else:
+            user = MappedDataclassUser(id=user_id, name="Queued name")
+            primary_key = user_id
+        with sessions.begin() as session:
+            session.add(user)
+
+        codec = MsgspecSerializer()
+        serializer = TaskSerializer(codec)
+        request_id = uuid4()
+        argument = UserBatch([user], request_id) if wrapped else [user]
+        payload = serializer.serialize(receive_mapped_user(argument=argument))
+        message = codec.decode_data(payload)
+        references = [
+            {
+                "__orm:sqlalchemy__": primary_key,
+                "__orm_class__": f"{__name__}.{model_class.__name__}",
+            }
+        ]
+        expected = {"users": references, "request_id": str(request_id)} if wrapped else references
+        assert message["params"]["kwargs"]["argument"] == expected
+
+        with sessions.begin() as session:
+            stored_user = session.get(model_class, primary_key)
+            assert stored_user is not None
+            stored_user.name = "Updated name"
+
+        # Native msgspec encoding writes UUID values as strings in the ORM reference.
+        legacy_payload = msgpack.encode(message)
+        for task_data in (payload, legacy_payload):
+            restored_task = await serializer.deserialize(task_data)
+            result = await restored_task.run()
+            received = result["users"][0] if wrapped else result[0]
+            assert isinstance(received, model_class)
+            assert received.id == user_id
+            assert received.name == "Updated name"
+    finally:
+        engine.dispose()
+
+
+@mark.unit
+def test_plain_dataclass_with_mapper_attribute_uses_native_encoding() -> None:
+    @dataclass
+    class Label:
+        value: str
+        identifier: UUID
+        tags: frozenset[str]
+        optional: str | UnsetType = UNSET
+        missing: str = field(init=False)
+        kind: ClassVar[str] = "label"
+        __mapper__ = "application metadata"
+
+    codec = MsgspecSerializer()
+    data = {"label": Label("plain", uuid4(), frozenset({"one", "two"}))}
+    payload = codec.serialize(data)
+
+    assert codec.decode_data(payload) == msgpack.decode(msgpack.encode(data))
+
+
+@mark.unit
+def test_container_subclasses_encode_stored_models() -> None:
+    class FilteredDict(dict[str, object]):
+        visible: ClassVar[dict[str, object]] = {}
+
+        def items(self):
+            return self.visible.items()
+
+        def keys(self):
+            return self.visible.keys()
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(self.visible)
+
+    class FilteredList(list[MappedDataclassUser]):
+        def __iter__(self) -> Iterator[MappedDataclassUser]:
+            return iter(())
+
+    user = MappedDataclassUser(id=uuid4(), name="Mapped user")
+    codec = MsgspecSerializer()
+    data = {"mapping": FilteredDict(user=user, tag="keep"), "sequence": FilteredList([user])}
+    reference = SqlalchemyOrmHook().encode(user)
+
+    assert codec.decode_data(codec.serialize(data)) == {
+        "mapping": {"user": reference, "tag": "keep"},
+        "sequence": [reference],
+    }
+
 
 # =============================================================================
 # Mock SQLAlchemy Model
@@ -62,42 +221,14 @@ class TestSqlalchemyOrmHook:
         obj = MockSQLAlchemyModel()
         assert hook.can_encode(obj) is False
 
-    @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", True)
-    def test_can_encode_with_mapper(self, hook: SqlalchemyOrmHook) -> None:
-        """Test can_encode detects model via __mapper__."""
-        obj = MagicMock()
-        obj.__mapper__ = MagicMock()
-        assert hook.can_encode(obj) is True
+    def test_can_encode_mapped_instances(self, hook: SqlalchemyOrmHook) -> None:
+        assert hook.can_encode(MappedDataclassUser(id=uuid4(), name="Mapped dataclass"))
+        assert hook.can_encode(OrmUser(tenant=str(uuid4()), id=uuid4(), name="Ordinary model"))
 
-    @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", True)
-    def test_can_encode_with_non_model(self, hook: SqlalchemyOrmHook) -> None:
-        """Test can_encode returns False for non-model objects."""
-        with patch("sqlalchemy.inspect", side_effect=Exception("Not a model")):
-            assert hook.can_encode("string") is False
-            assert hook.can_encode(123) is False
-            assert hook.can_encode({}) is False
-
-    @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", True)
-    def test_can_encode_with_declarative_base_isinstance(self, hook: SqlalchemyOrmHook) -> None:
-        """Test can_encode detects model via DeclarativeBase isinstance."""
-        obj = MagicMock()
-
-        # Test the __mapper__ path
-        obj.__mapper__ = MagicMock()
-        result = hook.can_encode(obj)
-        assert result is True
-
-    @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", True)
-    def test_can_encode_with_inspect_returns_mapper(self, hook: SqlalchemyOrmHook) -> None:
-        """Test can_encode detects model via sqlalchemy.inspect."""
-        obj = MagicMock()
-        obj.__mapper__ = None  # No __mapper__
-
-        with patch("sqlalchemy.inspect") as mock_inspect:
-            mock_mapper = MagicMock()
-            mock_inspect.return_value = mock_mapper
-            result = hook.can_encode(obj)
-            assert result is True
+    def test_can_encode_rejects_non_models(self, hook: SqlalchemyOrmHook) -> None:
+        assert not hook.can_encode(MockSQLAlchemyModel())
+        assert not hook.can_encode(MappedDataclassUser)
+        assert not hook.can_encode(OrmUser.__table__)
 
     @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", False)
     def test_get_model_pk_raises_when_not_available(self) -> None:
@@ -108,41 +239,18 @@ class TestSqlalchemyOrmHook:
 
     @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", True)
     def test_get_model_pk_single_column(self) -> None:
-        """Test _get_model_pk extracts single primary key."""
+        """Use an assigned key when the instance has no persisted identity."""
         hook = SqlalchemyOrmHook()
-        obj = MagicMock()
-        obj.id = 42
-
-        # Mock the sqlalchemy inspect
-        mock_mapper = MagicMock()
-        mock_pk_col = MagicMock()
-        mock_pk_col.name = "id"
-        mock_mapper.primary_key = [mock_pk_col]
-
-        with patch("sqlalchemy.inspect") as mock_inspect:
-            mock_inspect.return_value = mock_mapper
-            result = hook._get_model_pk(obj)
-            assert result == 42
+        user = MappedDataclassUser(id=uuid4(), name="Pending")
+        assert hook._get_model_pk(user) == user.id
 
     @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", True)
     def test_get_model_pk_composite(self) -> None:
         """Test _get_model_pk extracts composite primary key."""
         hook = SqlalchemyOrmHook()
-        obj = MagicMock()
-        obj.user_id = 1
-        obj.session_id = "abc123"
-
-        mock_mapper = MagicMock()
-        mock_pk_col1 = MagicMock()
-        mock_pk_col1.name = "user_id"
-        mock_pk_col2 = MagicMock()
-        mock_pk_col2.name = "session_id"
-        mock_mapper.primary_key = [mock_pk_col1, mock_pk_col2]
-
-        with patch("sqlalchemy.inspect") as mock_inspect:
-            mock_inspect.return_value = mock_mapper
-            result = hook._get_model_pk(obj)
-            assert result == (1, "abc123")
+        state = MagicMock(identity=(1, "abc123"))
+        with patch("sqlalchemy.inspect", return_value=state):
+            assert hook._get_model_pk(MagicMock()) == (1, "abc123")
 
     @mark.asyncio
     @patch("asynctasq.serializers.hooks.orm.sqlalchemy.SQLALCHEMY_AVAILABLE", False)
@@ -721,18 +829,11 @@ class TestSqlalchemyHookEdgeCases:
         with raises(NoInspectionAvailable):
             hook._get_model_pk(None)
 
-    def test_get_model_pk_with_no_primary_key(self) -> None:
-        """Test get_model_pk with model that has no primary key."""
+    def test_get_model_pk_rejects_unmapped_object(self) -> None:
         hook = SqlalchemyOrmHook()
 
-        # Mock model with no primary key
-        mock_model = MagicMock()
-        mock_model.__table__ = MagicMock()
-        mock_model.__table__.primary_key = MagicMock()
-        mock_model.__table__.primary_key.columns = []
-
         with raises(NoInspectionAvailable):
-            hook._get_model_pk(mock_model)
+            hook._get_model_pk(object())
 
     @mark.parametrize(
         "session_factory_value,expected_valid",
@@ -824,17 +925,10 @@ class TestSqlalchemyOrmHookEncode:
     def test_encode_model_with_single_pk(self, hook: SqlalchemyOrmHook) -> None:
         """Test encode extracts single primary key."""
         obj = MagicMock()
-        obj.id = 42
         obj.__class__.__module__ = "myapp.models"
         obj.__class__.__name__ = "Product"
 
-        mock_mapper = MagicMock()
-        mock_pk_col = MagicMock()
-        mock_pk_col.name = "id"
-        mock_mapper.primary_key = [mock_pk_col]
-
-        with patch("sqlalchemy.inspect") as mock_inspect:
-            mock_inspect.return_value = mock_mapper
+        with patch("sqlalchemy.inspect", return_value=MagicMock(identity=(42,))):
             result = hook.encode(obj)
 
         assert result["__orm:sqlalchemy__"] == 42  # type_key maps to pk value
@@ -843,20 +937,10 @@ class TestSqlalchemyOrmHookEncode:
     def test_encode_model_with_composite_pk(self, hook: SqlalchemyOrmHook) -> None:
         """Test encode extracts composite primary key."""
         obj = MagicMock()
-        obj.user_id = 1
-        obj.session_id = "abc"
         obj.__class__.__module__ = "myapp.models"
         obj.__class__.__name__ = "Session"
 
-        mock_mapper = MagicMock()
-        mock_pk_col1 = MagicMock()
-        mock_pk_col1.name = "user_id"
-        mock_pk_col2 = MagicMock()
-        mock_pk_col2.name = "session_id"
-        mock_mapper.primary_key = [mock_pk_col1, mock_pk_col2]
-
-        with patch("sqlalchemy.inspect") as mock_inspect:
-            mock_inspect.return_value = mock_mapper
+        with patch("sqlalchemy.inspect", return_value=MagicMock(identity=(1, "abc"))):
             result = hook.encode(obj)
 
         assert result["__orm:sqlalchemy__"] == (1, "abc")  # type_key maps to composite pk
