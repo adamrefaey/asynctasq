@@ -1,6 +1,6 @@
 [project]
 name = "asynctasq"
-version = "2.0.2"
+version = "2.0.3"
 description = "Asyncio task queue for Python with Redis, PostgreSQL, MySQL, RabbitMQ, and Amazon SQS backends."
 readme = "README.md"
 requires-python = ">=3.12"
