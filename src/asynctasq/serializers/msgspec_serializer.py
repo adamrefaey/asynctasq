@@ -11,15 +11,25 @@ import asyncio
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
+from inspect import getattr_static, isdatadescriptor
+from types import GetSetDescriptorType, MemberDescriptorType
 from typing import TYPE_CHECKING, Any, Final, cast
 from uuid import UUID
 
-from msgspec import DecodeError
+from msgspec import UNSET, DecodeError
 from msgspec import msgpack as msgspec_msgpack
 from msgspec.msgpack import Ext
 
 from .base_serializer import BaseSerializer, InvalidTaskPayload
-from .hooks import AsyncTypeHook, HookRegistry, create_default_registry, register_orm_hooks
+from .hooks import (
+    AsyncTypeHook,
+    BaseOrmHook,
+    HookRegistry,
+    create_default_registry,
+    register_orm_hooks,
+)
+from .hooks.orm.sqlalchemy import SQLALCHEMY_AVAILABLE, is_mapped_class
 
 if TYPE_CHECKING:
     from msgspec.msgpack import Decoder as MsgspecDecoder
@@ -41,6 +51,9 @@ _MAX_ASYNC_REFERENCES: Final[int] = 1024
 # Type tuple for fast isinstance checks (single C-level check vs multiple)
 _PRIMITIVES: Final[tuple[type, ...]] = (bool, int, float, str, bytes)
 _CONTAINERS: Final[tuple[type, ...]] = (dict, list, tuple)
+_EXTENSION_SCALARS: Final[tuple[type, ...]] = (date, UUID, Decimal)
+_SET_TYPES: Final[tuple[type, ...]] = (set, frozenset)
+_MISSING_FIELD = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,17 +61,78 @@ class _PendingReference:
     index: int
 
 
-def _encode_types(obj: Any, enc_hook: Any) -> Any:
-    """Pre-process data to convert special types to MessagePack Ext objects.
+def _instance_namespace(obj: Any, cls: type) -> dict[str, Any]:
+    """Read instance storage even when the class exposes its own __dict__ attribute."""
+    for base in cls.__mro__:
+        descriptor = vars(base).get("__dict__")
+        if isinstance(descriptor, GetSetDescriptorType):
+            return descriptor.__get__(obj, cls)
+    state = object.__getstate__(obj)
+    if isinstance(state, tuple):
+        state = state[0]
+    return state if isinstance(state, dict) else {}
+
+
+def _encode_dataclass(obj: Any, fields: dict[str, Any], enc_hook: Any) -> Any:
+    """Prepare dataclass fields while preserving msgspec's native field selection."""
+    cls = type(obj)
+    class_namespace = vars(cls)
+    # With standard attribute access, msgspec reads instance values and data descriptors.
+    namespace = None
+    try:
+        if cls.__getattribute__ is not object.__getattribute__ or hasattr(cls, "__getattr__"):
+            fields = obj.__dataclass_fields__
+            if type(fields) is not dict:
+                return obj
+        elif isinstance(class_namespace.get("__dict__"), GetSetDescriptorType):
+            namespace = obj.__dict__
+        elif getattr(cls, "__dictoffset__", None) == 0:
+            namespace = {}
+        else:
+            namespace = _instance_namespace(obj, cls)
+    except Exception:
+        # Let msgspec handle objects whose field storage cannot be read here.
+        return obj
+
+    encoded = {}
+    for name in fields:
+        if type(name) is not str:
+            continue
+        try:
+            if namespace is None:
+                value = getattr(obj, name)
+            else:
+                value = namespace.get(name, _MISSING_FIELD)
+                if value is _MISSING_FIELD:
+                    descriptor = class_namespace.get(name, _MISSING_FIELD)
+                    if descriptor is _MISSING_FIELD:
+                        descriptor = getattr_static(cls, name, None)
+                    if not isinstance(descriptor, MemberDescriptorType) and (
+                        not isdatadescriptor(descriptor) or not hasattr(type(descriptor), "__get__")
+                    ):
+                        continue
+                    value = getattr(obj, name)
+        except (AttributeError, KeyError):
+            continue
+        if value is not UNSET:
+            encoded[name] = (
+                value
+                if value is None or isinstance(value, _PRIMITIVES)
+                else _encode_types(value, enc_hook, native=True)
+            )
+    return encoded
+
+
+def _encode_types(obj: Any, enc_hook: Any, native: bool = False) -> Any:
+    """Prepare MessagePack extensions and ORM references.
 
     msgspec handles datetime/UUID/Decimal/set/frozenset natively during encoding,
     converting them to strings/lists. On schemaless decode, this loses type info.
     This function converts them to Ext objects BEFORE msgspec encoding, ensuring
     they're preserved as extension types with binary-efficient encoding.
 
-    Note: This pre-processing is necessary because msgspec's enc_hook is only
-    called for types msgspec doesn't know how to handle natively. Since msgspec
-    converts datetime/UUID/Decimal to strings automatically, enc_hook never sees them.
+    msgspec's enc_hook is only called for unsupported types. Walk dataclass
+    fields to find mapped instances while preserving their native field encoding.
 
     Performance optimizations:
     - Fast path for None and primitives (most common case ~70%)
@@ -69,6 +143,7 @@ def _encode_types(obj: Any, enc_hook: Any) -> Any:
     Args:
         obj: The object to process
         enc_hook: The encoding hook for ORM models
+        native: Preserve native msgspec encoding for values in dataclass fields
 
     Returns:
         Processed object (original if no changes needed, new object otherwise)
@@ -82,50 +157,39 @@ def _encode_types(obj: Any, enc_hook: Any) -> Any:
     if isinstance(obj, _PRIMITIVES):
         return obj
 
-    # datetime -> Ext (check BEFORE date since datetime is a date subclass)
-    if isinstance(obj, datetime):
-        return Ext(_EXT_DATETIME, obj.isoformat().encode("utf-8"))
-
-    # date -> Ext
-    if isinstance(obj, date):
-        return Ext(_EXT_DATE, obj.isoformat().encode("utf-8"))
-
-    # UUID -> Ext (use 16-byte binary for compactness)
-    if isinstance(obj, UUID):
-        return Ext(_EXT_UUID, obj.bytes)
-
-    # Decimal -> Ext
-    if isinstance(obj, Decimal):
+    if not native and isinstance(obj, _EXTENSION_SCALARS):
+        # datetime precedes date because datetime is a subclass of date.
+        if isinstance(obj, datetime):
+            return Ext(_EXT_DATETIME, obj.isoformat().encode("utf-8"))
+        if isinstance(obj, date):
+            return Ext(_EXT_DATE, obj.isoformat().encode("utf-8"))
+        if isinstance(obj, UUID):
+            return Ext(_EXT_UUID, obj.bytes)
         return Ext(_EXT_DECIMAL, str(obj).encode("utf-8"))
 
-    # set -> Ext with nested msgpack array
-    if isinstance(obj, set):
-        processed = [_encode_types(item, enc_hook) for item in obj]
+    if isinstance(obj, _SET_TYPES):
+        processed = [_encode_types(item, enc_hook, native) for item in obj]
+        if native:
+            return processed
+        code = _EXT_SET if isinstance(obj, set) else _EXT_FROZENSET
         nested_data = msgspec_msgpack.encode(processed, enc_hook=enc_hook)
-        return Ext(_EXT_SET, nested_data)
+        return Ext(code, nested_data)
 
-    # frozenset -> Ext with nested msgpack array
-    if isinstance(obj, frozenset):
-        processed = [_encode_types(item, enc_hook) for item in obj]
-        nested_data = msgspec_msgpack.encode(processed, enc_hook=enc_hook)
-        return Ext(_EXT_FROZENSET, nested_data)
-
-    # dict -> recursively process values, only create new dict if changes
+    # Walk the same stored entries msgspec reads, including for container subclasses.
     if isinstance(obj, dict):
         result = obj
-        for key, value in obj.items():
-            new_value = _encode_types(value, enc_hook)
+        for key, value in dict.items(obj):
+            new_value = _encode_types(value, enc_hook, native)
             if new_value is not value:
                 if result is obj:
-                    result = dict.copy(obj)
+                    result = obj.copy() if type(obj) is dict else dict(dict.items(obj))
                 result[key] = new_value
         return result
 
-    # list -> recursively process items, only create new list if changes
     if isinstance(obj, list):
         result = obj
-        for i, item in enumerate(obj):
-            new_item = _encode_types(item, enc_hook)
+        for i, item in enumerate(list.__iter__(obj)):
+            new_item = _encode_types(item, enc_hook, native)
             if new_item is not item:
                 if result is obj:
                     result = list.copy(obj)
@@ -134,9 +198,21 @@ def _encode_types(obj: Any, enc_hook: Any) -> Any:
 
     # tuple -> convert to list for msgpack, process items
     if isinstance(obj, tuple):
-        return [_encode_types(item, enc_hook) for item in obj]
+        items = tuple.__iter__(obj) if native else obj
+        return [_encode_types(item, enc_hook, native) for item in items]
 
-    # Unknown type - return as-is, let enc_hook handle ORM models
+    if not SQLALCHEMY_AVAILABLE:
+        return obj
+
+    cls = type(obj)
+    fields = getattr(cls, "__dataclass_fields__", None)
+    if type(fields) is dict and not issubclass(cls, Enum):
+        if is_mapped_class(cls):
+            reference = enc_hook(obj, allow_native=True)
+            if reference is not obj:
+                return reference
+        return _encode_dataclass(obj, fields, enc_hook)
+
     return obj
 
 
@@ -145,20 +221,24 @@ _EXT_DECODED_TYPES: Final[tuple[type, ...]] = (datetime, date, UUID, Decimal, se
 
 
 def _create_enc_hook(registry: HookRegistry) -> Any:
-    """Create an encoding hook for ORM models and custom types.
-
-    Note: datetime/UUID/Decimal/set/frozenset are pre-processed to Ext objects
-    in _encode_types() before reaching msgspec, so they won't hit this hook.
-    This hook handles ORM models and any types that somehow reach msgspec's
-    encoder without being pre-processed.
-    """
+    """Encode custom types and preserve primary-key types in ORM references."""
     find_encoder = registry.find_encoder
 
-    def enc_hook(obj: Any) -> Any:
-        # Try registry hooks for ORM models and custom types
+    def enc_hook(obj: Any, *, allow_native: bool = False) -> Any:
         hook = find_encoder(obj)
         if hook is not None:
-            return hook.encode(obj)
+            encoded = hook.encode(obj)
+            if isinstance(hook, BaseOrmHook):
+                key = hook.type_key
+                primary_key = encoded.get(key)
+                prepared = _encode_types(primary_key, enc_hook)
+                if prepared is not primary_key:
+                    encoded = {**encoded, key: prepared}
+            elif allow_native:
+                return _encode_types(encoded, enc_hook)
+            return encoded
+        if allow_native:
+            return obj
 
         raise NotImplementedError(f"Object of type {type(obj)} is not serializable")
 
@@ -313,7 +393,6 @@ class MsgspecSerializer(BaseSerializer):
         Returns:
             Msgpack-encoded bytes
         """
-        # Pre-process to convert special types to Ext objects
         processed = _encode_types(obj, self._enc_hook)
         return self._encoder.encode(processed)
 

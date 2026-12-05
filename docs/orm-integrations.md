@@ -46,6 +46,10 @@ async def greet_user(user: User | None) -> None:
 
 With the task and model imported in your async producer, load a committed row in a session and call `await greet_user(user).dispatch()`. The worker imports `myapp.tasks` and listens on `users`. The hook supports composite primary keys and closes its lookup session before handing the model to the task. Open a task-owned session for changes, lazy relationships, or additional queries.
 
+SQLAlchemy mapped dataclasses use primary-key references, including when passed inside a plain dataclass. The plain dataclass arrives as a field dictionary with the model reloaded in the corresponding field. Workers can restore older SQLAlchemy references that stored UUID primary keys as strings.
+
+If an older job stored the model as a field dictionary, redispatch it from the original arguments with the updated producer to include the ORM reference.
+
 Create engines per process. In an embedding app, dispose the engine after its worker has drained. The AsyncTasQ runner disposes an async engine set in global config with `init({"sqlalchemy_engine": engine})`. For an async factory whose connections should be opened on each use, `create_worker_session_factory(dsn)` creates one with `NullPool`. [SQLAlchemy asyncio](https://docs.sqlalchemy.org/en/21/orm/extensions/asyncio.html)
 
 ## Django ORM
