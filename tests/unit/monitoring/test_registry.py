@@ -1,12 +1,17 @@
 """Tests for EventRegistry."""
 
 import asyncio
+from collections import deque
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
+from weakref import WeakKeyDictionary
 
-from pytest import main, mark
+from pytest import LogCaptureFixture, main, mark, raises
 
+from asynctasq.config import Config, EventsConfig
 from asynctasq.monitoring import EventRegistry, EventType, LoggingEventEmitter, TaskEvent
+from asynctasq.monitoring.emitters import RedisEventEmitter
+from asynctasq.monitoring.registry import _EventBatch
 
 
 @mark.unit
@@ -512,6 +517,96 @@ class TestEventRegistryEdgeCases:
 
         # Give time for any potential background task
         await asyncio.sleep(0.01)
+
+
+def _event() -> TaskEvent:
+    return TaskEvent(
+        event_type=EventType.TASK_STARTED,
+        task_id="test-task",
+        task_name="TestTask",
+        queue="q",
+        worker_id="test-worker",
+    )
+
+
+@mark.unit
+def test_emit_nowait_without_an_event_loop_is_safe(caplog: LogCaptureFixture) -> None:
+    emitter = LoggingEventEmitter()
+    emitter.emit = AsyncMock()
+    with (
+        patch.object(EventRegistry, "_disabled", False),
+        patch.object(EventRegistry, "_emitters", {emitter}),
+        caplog.at_level("DEBUG"),
+    ):
+        EventRegistry.emit_nowait(_event())
+    emitter.emit.assert_not_awaited()
+    assert "No event loop for emit_nowait" in caplog.text
+
+
+@mark.unit
+@mark.asyncio
+async def test_cancelled_event_drain_discards_events_after_retry_deadline() -> None:
+    batch = _EventBatch(events=deque([_event()]))
+    begun = asyncio.Event()
+
+    async def block(_event: TaskEvent) -> None:
+        begun.set()
+        await asyncio.Future()
+
+    with (
+        patch.object(EventRegistry, "emit", side_effect=block) as emit,
+        patch("asynctasq.monitoring.registry._EMIT_TIMEOUT", 0),
+    ):
+        drain = asyncio.create_task(EventRegistry._drain(batch))
+        await begun.wait()
+        drain.cancel()
+        with raises(asyncio.CancelledError):
+            await drain
+
+    assert emit.await_count == 2
+    assert not batch.events
+
+
+@mark.unit
+@mark.asyncio
+async def test_event_flush_cancels_a_stuck_emitter_on_timeout(caplog: LogCaptureFixture) -> None:
+    batch = _EventBatch(events=deque([_event()]))
+    loop = asyncio.get_running_loop()
+    batches = WeakKeyDictionary({loop: batch})
+    begun = asyncio.Event()
+
+    async def block(_event: TaskEvent) -> None:
+        begun.set()
+        await asyncio.Future()
+
+    with (
+        patch.object(EventRegistry, "_batches", batches),
+        patch.object(EventRegistry, "emit", side_effect=block),
+        patch("asynctasq.monitoring.registry._EMIT_TIMEOUT", 0),
+    ):
+        drain = EventRegistry._drain_task(loop, batch)
+        await begun.wait()
+        await EventRegistry.flush()
+
+    assert drain.cancelled()
+    assert loop not in batches
+    assert "Timed out draining monitoring events" in caplog.text
+
+
+@mark.unit
+def test_initialize_adds_redis_emitter_when_enabled() -> None:
+    config = Config(events=EventsConfig(enable_all=True, enable_event_emitter_redis=True))
+    with (
+        patch.object(Config, "get", return_value=config),
+        patch.object(EventRegistry, "_emitters", set()),
+        patch.object(EventRegistry, "_config"),
+        patch.object(EventRegistry, "_disabled"),
+    ):
+        EventRegistry.init()
+        assert {type(emitter) for emitter in EventRegistry.get_all()} == {
+            LoggingEventEmitter,
+            RedisEventEmitter,
+        }
 
 
 if __name__ == "__main__":

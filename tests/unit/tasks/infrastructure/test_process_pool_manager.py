@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures.process import BrokenProcessPool
+import signal
 import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pytest import main
 
+from asynctasq.tasks.infrastructure import process_pool_manager
 from asynctasq.tasks.infrastructure.process_pool_manager import (
     ProcessPoolManager,
     _recycle_limit,
@@ -722,6 +724,55 @@ class TestProcessPoolManagerEdgeCases:
         pool = manager.get_sync_pool()
         assert pool is not None
         assert manager.is_initialized()
+
+
+@pytest.mark.unit
+def test_subprocess_termination_exits_without_error() -> None:
+    with patch("asynctasq.tasks.infrastructure.process_pool_manager.signal.signal") as register:
+        process_pool_manager._setup_subprocess_io()
+
+    handlers = {entry.args[0]: entry.args[1] for entry in register.call_args_list}
+    assert set(handlers) == {signal.SIGINT, signal.SIGTERM}
+    with pytest.raises(SystemExit) as stopped:
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+    assert stopped.value.code == 0
+
+
+@pytest.mark.unit
+def test_warm_process_initializer_starts_loop_and_registers_cleanup() -> None:
+    loop = MagicMock(spec=asyncio.AbstractEventLoop)
+    with (
+        patch.object(process_pool_manager, "_process_loop", None),
+        patch.object(process_pool_manager, "_loop_thread", None),
+        patch.object(process_pool_manager, "_setup_subprocess_io") as prepare_io,
+        patch.object(process_pool_manager.asyncio, "new_event_loop", return_value=loop),
+        patch.object(process_pool_manager.asyncio, "set_event_loop") as set_loop,
+        patch.object(process_pool_manager.threading, "Thread") as thread,
+        patch("atexit.register") as on_exit,
+    ):
+        process_pool_manager.init_warm_event_loop()
+
+    prepare_io.assert_called_once()
+    set_loop.assert_called_once_with(loop)
+    thread.assert_called_once_with(target=loop.run_forever, daemon=True)
+    thread.return_value.start.assert_called_once()
+    on_exit.assert_called_once_with(process_pool_manager._cleanup_warm_event_loop)
+
+
+@pytest.mark.unit
+def test_discard_broken_async_pool_retires_the_current_pool_only() -> None:
+    manager = ProcessPoolManager()
+    broken = MagicMock()
+    stranger = MagicMock()
+    manager._async_pool = broken
+
+    manager.discard_broken_pool(stranger)
+    assert manager._async_pool is broken
+    stranger.shutdown.assert_not_called()
+
+    manager.discard_broken_pool(broken)
+    assert manager._async_pool is None
+    broken.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

@@ -3,7 +3,8 @@
 Tests all data types, custom type handling, ORM models, and edge cases.
 """
 
-from collections.abc import Iterator
+import asyncio
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -14,6 +15,9 @@ from uuid import UUID, uuid4
 from msgspec import msgpack
 import pytest
 
+from asynctasq.serializers import msgspec_serializer
+from asynctasq.serializers.base_serializer import InvalidTaskPayload
+from asynctasq.serializers.hooks import AsyncTypeHook, TypeHook
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
 
 
@@ -1608,3 +1612,208 @@ class TestMsgspecDecodeSyncTypesPaths:
         assert decoded["first"] == "unchanged"
         assert decoded["second"] == ts
         assert decoded["third"] == 123
+
+
+@pytest.mark.parametrize("slotted_base", [False, True])
+def test_dataclass_uses_instance_storage_behind_a_shadowed_dict(slotted_base: bool) -> None:
+    @dataclass
+    class PlainBase:
+        value: int
+
+    class SlottedBase:
+        __slots__ = ("slot",)
+
+    class Inherited(PlainBase):
+        @property
+        def __dict__(self) -> dict[str, object]:  # pyright: ignore[reportIncompatibleVariableOverride]
+            return {"value": "view"}
+
+    @dataclass
+    class WithSlot(SlottedBase):
+        value: int
+
+        @property
+        def __dict__(self) -> dict[str, object]:  # pyright: ignore[reportIncompatibleVariableOverride]
+            return {"value": "view"}
+
+    obj = WithSlot(42) if slotted_base else Inherited(42)
+    if isinstance(obj, WithSlot):
+        obj.slot = "slot value"
+    codec = MsgspecSerializer()
+    assert codec.decode_data(codec.serialize({"item": obj})) == {"item": {"value": 42}}
+
+
+def test_dataclass_skips_invalid_and_unavailable_field_entries() -> None:
+    @dataclass
+    class SparseFields:
+        value: int = 42
+        unavailable: int = 0
+
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__dataclass_fields__":
+                fields = type(self).__dataclass_fields__
+                return {1: fields["value"], **fields}
+            if name == "unavailable":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    codec = MsgspecSerializer()
+    assert codec.decode_data(codec.serialize({"item": SparseFields()})) == {"item": {"value": 42}}
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_dataclass_encoder_defers_to_native_for_unusable_fields(unreadable: bool) -> None:
+    @dataclass
+    class ChangingFields:
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__dataclass_fields__":
+                if unreadable:
+                    raise AttributeError(name)
+                return None
+            return super().__getattribute__(name)
+
+    obj = ChangingFields()
+    prepared = msgspec_serializer._encode_dataclass(obj, ChangingFields.__dataclass_fields__, None)
+    assert prepared is obj
+
+
+def test_dataclass_can_serialize_without_sqlalchemy(monkeypatch: pytest.MonkeyPatch) -> None:
+    @dataclass
+    class Record:
+        value: int
+
+    monkeypatch.setattr(msgspec_serializer, "SQLALCHEMY_AVAILABLE", False)
+    codec = MsgspecSerializer()
+    data = {"record": Record(42)}
+    assert codec.serialize(data) == msgpack.encode(data)
+
+
+class _ValueHook(TypeHook[complex]):
+    type_key = "test-value"
+
+    def can_encode(self, obj: object) -> bool:
+        return isinstance(obj, complex)
+
+    def encode(self, obj: complex) -> dict[str, Any]:
+        return {self.type_key: Decimal(str(obj.real))}
+
+    def decode(self, data: dict[str, Any]) -> complex:
+        return complex(float(data[self.type_key]))
+
+
+def test_native_encoding_prepares_registered_hooks_and_keeps_unknown_objects() -> None:
+    codec = MsgspecSerializer()
+    codec.register_hook(_ValueHook())
+    unknown = object()
+
+    encoded = codec._enc_hook(4 + 0j, allow_native=True)
+    assert codec.decode_data(msgpack.encode(encoded)) == {"test-value": Decimal("4.0")}
+    assert codec._enc_hook(unknown, allow_native=True) is unknown
+
+
+@pytest.mark.parametrize(
+    ("data", "error"),
+    [
+        (b"\xc1", "Invalid MessagePack task data"),
+        (msgpack.encode([]), "Task data must be a mapping"),
+    ],
+)
+def test_decode_data_rejects_invalid_input(data: bytes, error: str) -> None:
+    with pytest.raises(InvalidTaskPayload, match=error):
+        MsgspecSerializer().decode_data(data)
+
+
+def test_nested_frozensets_respect_extension_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    codec = MsgspecSerializer()
+    data = {"nested": frozenset({frozenset({frozenset({1})})})}
+    encoded = codec.serialize(data)
+    assert codec.decode_data(encoded) == data
+
+    monkeypatch.setattr(msgspec_serializer, "_MAX_NESTED_EXTENSIONS", 2)
+    with pytest.raises(InvalidTaskPayload, match="Invalid MessagePack task data") as error:
+        codec.decode_data(encoded)
+    assert "Too many nested MessagePack extensions" in str(error.value.__cause__)
+
+
+@pytest.mark.asyncio
+async def test_restore_params_rejects_recursive_containers() -> None:
+    cycle: list[Any] = []
+    cycle.append(cycle)
+    with pytest.raises(InvalidTaskPayload, match="nested too deeply"):
+        await MsgspecSerializer().restore_params({"value": cycle})
+
+
+@pytest.mark.asyncio
+async def test_sync_hook_preserves_tuple_shape_and_leaves_input_untouched() -> None:
+    codec = MsgspecSerializer()
+    codec.register_hook(_ValueHook())
+    unknown = object()
+    encoded_value = {"test-value": 5}
+    items = [encoded_value, unknown]
+
+    restored = await codec.restore_params({"items": (items,)})
+
+    assert restored["items"] == ([5 + 0j, unknown],)
+    assert items[0] is encoded_value
+
+
+@pytest.mark.asyncio
+async def test_pipeline_preserves_values_after_a_decoded_entry() -> None:
+    codec = MsgspecSerializer()
+    codec.register_hook(_ValueHook())
+    data = {"first": {"test-value": 5}, "second": "retained"}
+    assert await codec.pipeline.decode_async(data) == {"first": 5 + 0j, "second": "retained"}
+
+
+class _ReferenceHook(AsyncTypeHook[str]):
+    type_key = "test-reference"
+
+    def __init__(self, lookup: Callable[[str], Awaitable[str]]) -> None:
+        self.lookup = lookup
+
+    def can_encode(self, obj: object) -> bool:
+        return False
+
+    def encode(self, obj: str) -> dict[str, Any]:
+        return {self.type_key: obj}
+
+    async def decode_async(self, data: dict[str, Any]) -> str:
+        return await self.lookup(data[self.type_key])
+
+
+@pytest.mark.asyncio
+async def test_async_references_restore_tuple_values_and_preserve_existing_types() -> None:
+    async def lookup(key: str) -> str:
+        return key.upper()
+
+    codec = MsgspecSerializer()
+    codec.register_hook(_ReferenceHook(lookup))
+    amount = Decimal("2.5")
+    unknown = object()
+    refs = ({"test-reference": "one"}, {"test-reference": "two"}, amount, unknown)
+
+    assert (await codec.restore_params({"refs": refs}))["refs"] == ("ONE", "TWO", amount, unknown)
+
+
+@pytest.mark.asyncio
+async def test_async_lookup_failure_cancels_outstanding_references() -> None:
+    pending = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def lookup(key: str) -> str:
+        if key == "bad":
+            await pending.wait()
+            raise LookupError("lookup failed")
+        pending.set()
+        try:
+            return await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    codec = MsgspecSerializer()
+    codec.register_hook(_ReferenceHook(lookup))
+    with pytest.raises(LookupError, match="lookup failed"):
+        await codec.restore_params(
+            {"refs": [{"test-reference": "bad"}, {"test-reference": "pending"}]}
+        )
+    assert cancelled.is_set()

@@ -499,5 +499,26 @@ class TestFunctionTaskProcessExecution:
         assert result == "hello-world-test"
 
 
+@mark.unit
+@mark.parametrize("method", ["_execute_async_direct", "_execute_async_process"])
+@mark.asyncio
+async def test_async_execution_rejects_synchronous_functions(method: str) -> None:
+    job = FunctionTask(lambda: 42)
+    with raises(TypeError, match="Expected async function"):
+        await getattr(job, method)()
+
+
+@task
+def _registered_add_one(value: int) -> int:
+    return value + 1
+
+
+@mark.unit
+def test_registered_process_call_resolves_the_task_function() -> None:
+    operation = _registered_add_one(41)._registered_process_call()
+    assert operation is not None
+    assert operation() == 42
+
+
 if __name__ == "__main__":
     main([__file__, "-s", "-m", "unit"])

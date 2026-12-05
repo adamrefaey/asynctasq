@@ -15,8 +15,9 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from pytest import main, mark, raises
+from pytest import LogCaptureFixture, main, mark, raises
 
+from asynctasq.config import Config
 from asynctasq.core.worker import Worker
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.monitoring import EventRegistry, EventType
@@ -2554,6 +2555,175 @@ class TestWorkerHealthStatus:
 
             # Should show 1 hour (3600 seconds)
             assert health["uptime_seconds"] == 3600
+
+
+@mark.unit
+@mark.parametrize(
+    ("options", "message"),
+    [
+        ({"concurrency": 0}, "concurrency must be positive"),
+        ({"max_tasks": -1}, "max_tasks must be nonnegative"),
+        ({"heartbeat_interval": float("nan")}, "heartbeat_interval must be positive and finite"),
+    ],
+)
+def test_worker_rejects_invalid_limits(options: dict[str, Any], message: str) -> None:
+    with raises(ValueError, match=message):
+        Worker(MagicMock(spec=BaseDriver), **options)
+
+
+@mark.unit
+@mark.asyncio
+async def test_worker_imports_tasks_and_cancels_a_stuck_poll_during_shutdown() -> None:
+    driver = MagicMock(spec=BaseDriver)
+    worker = Worker(driver, config=Config(task_modules=("example_tasks",)))
+    polling = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def blocking_poll() -> None:
+        polling.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    with (
+        patch("asynctasq.core.worker.import_module") as load,
+        patch.object(worker, "_run", side_effect=blocking_poll),
+    ):
+        running = asyncio.create_task(worker.start(handle_signals=False))
+        try:
+            await asyncio.wait_for(polling.wait(), timeout=2)
+            with raises(RuntimeError, match="already running"):
+                await worker.start(handle_signals=False)
+        finally:
+            # Simulate the shutdown deadline without waiting five seconds.
+            with patch(
+                "asynctasq.core.worker.asyncio.wait", new=AsyncMock(return_value=(set(), set()))
+            ) as wait:
+                running.cancel()
+                with raises(asyncio.CancelledError):
+                    await running
+                assert wait.await_args is not None and wait.await_args.kwargs == {"timeout": 5.0}
+
+        load.assert_called_once_with("example_tasks")
+    assert cancelled.is_set()
+    driver.disconnect.assert_awaited_once()
+    assert worker._started is False
+
+
+@mark.unit
+def test_worker_dispatches_shutdown_signal_when_handlers_are_unavailable() -> None:
+    worker = Worker(MagicMock(spec=BaseDriver))
+    worker._running = True
+    loop = MagicMock(spec=asyncio.AbstractEventLoop)
+    loop.add_signal_handler.side_effect = NotImplementedError
+
+    with worker._shutdown_handlers(loop, enabled=True):
+        Worker._stop_signal_workers()
+
+    loop.add_signal_handler.assert_called_once()
+    loop.remove_signal_handler.assert_not_called()
+    assert worker._running is False
+
+
+@mark.unit
+@mark.asyncio
+async def test_worker_stops_retrying_fetches_during_shutdown() -> None:
+    worker = Worker(MagicMock(spec=BaseDriver))
+    worker._running = True
+
+    async def fail_as_worker_stops() -> None:
+        worker._handle_shutdown()
+        raise ConnectionError("connection lost")
+
+    with patch.object(worker, "_fetch_task", side_effect=fail_as_worker_stops) as fetch:
+        await worker._run()
+    fetch.assert_awaited_once()
+    assert not worker._tasks
+
+
+@mark.unit
+@mark.asyncio
+async def test_worker_reports_unexpected_task_errors(caplog: LogCaptureFixture) -> None:
+    async def fail() -> None:
+        raise RuntimeError("unexpected task error")
+
+    worker = Worker(MagicMock(spec=BaseDriver))
+    task = asyncio.create_task(fail())
+    worker._tasks.add(task)
+    with raises(RuntimeError, match="unexpected task error"):
+        await task
+
+    worker._task_done(task)
+
+    assert not worker._tasks
+    assert "Task handler exited unexpectedly" in caplog.text
+
+
+@mark.unit
+@mark.asyncio
+async def test_worker_long_polls_when_configured() -> None:
+    driver = MagicMock(spec=BaseDriver)
+    driver.dequeue.return_value = b"payload"
+    worker = Worker(driver, queues=["q"])
+    worker._poll_seconds = 2
+
+    assert await worker._fetch_task() == (b"payload", "q")
+    driver.dequeue.assert_awaited_once_with("q", poll_seconds=2)
+
+
+@mark.unit
+@mark.asyncio
+async def test_worker_terminally_rejects_a_task_without_id() -> None:
+    driver = MagicMock(spec=BaseDriver)
+    driver.mark_failed = AsyncMock()
+    worker = Worker(driver)
+    task = ConcreteTask()
+    task._task_id = None
+    with patch.object(worker, "_deserialize_task", return_value=task):
+        await worker._process_task(b"payload", "q")
+
+    driver.mark_failed.assert_awaited_once_with("q", b"payload")
+    driver.nack.assert_not_awaited()
+    assert worker._tasks_processed == 1
+
+
+@mark.unit
+@mark.asyncio
+async def test_worker_logs_settlement_and_receipt_release_failures(
+    caplog: LogCaptureFixture,
+) -> None:
+    driver = MagicMock(spec=BaseDriver)
+    driver.nack.side_effect = OSError("nack failed")
+    driver.mark_failed = AsyncMock(side_effect=OSError("rejection failed"))
+    driver._abandon_receipt = AsyncMock(side_effect=OSError("release failed"))
+    worker = Worker(driver)
+
+    await worker._nack("q", b"payload")
+    await worker._mark_failed("q", b"rejected")
+
+    assert driver._abandon_receipt.await_count == 2
+    assert "Failed to release a delivery" in caplog.text
+    assert "Failed to return task delivery" in caplog.text
+    assert "Failed to remove rejected task delivery" in caplog.text
+
+
+@mark.unit
+@mark.asyncio
+async def test_worker_cleanup_reports_process_pool_errors(caplog: LogCaptureFixture) -> None:
+    driver = MagicMock(spec=BaseDriver)
+    worker = Worker(driver)
+    manager = MagicMock()
+    manager.shutdown = AsyncMock(side_effect=RuntimeError("shutdown failed"))
+    with patch(
+        "asynctasq.tasks.infrastructure.process_pool_manager.get_default_manager",
+        return_value=manager,
+    ):
+        await worker._cleanup()
+
+    driver.disconnect.assert_awaited_once()
+    manager.shutdown.assert_awaited_once()
+    assert "Failed to shut down the process pool" in caplog.text
 
 
 if __name__ == "__main__":

@@ -1023,5 +1023,25 @@ class TestCleanup:
         assert driver.disconnect.call_count == 1
 
 
+@mark.unit
+@mark.asyncio
+async def test_driver_and_dispatcher_cannot_be_reused_on_another_loop() -> None:
+    driver = MagicMock(spec=BaseDriver)
+    dispatcher = Dispatcher(driver)
+    owner = asyncio.new_event_loop()
+    try:
+        dispatcher._owner_loop = owner
+        with patch.dict(
+            "asynctasq.core.dispatcher._dispatchers", {(owner, id(driver)): dispatcher}, clear=True
+        ):
+            with raises(RuntimeError, match="driver is in use on another event loop"):
+                get_dispatcher(driver)
+            with raises(RuntimeError, match="dispatcher is in use on another event loop"):
+                await dispatcher.dispatch(ConcreteTask())
+    finally:
+        owner.close()
+    driver.enqueue.assert_not_called()
+
+
 if __name__ == "__main__":
     main([__file__, "-s", "-m", "unit"])

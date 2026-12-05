@@ -5,11 +5,55 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import ModuleType
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
 from asynctasq.tasks.services.function_resolver import FunctionResolver
+
+
+def test_regular_module_uses_preloaded_module_then_path_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "queued_application.py"
+    path.touch()
+    registered = ModuleType("queued_application")
+    monkeypatch.setitem(sys.modules, registered.__name__, registered)
+    monkeypatch.setattr(FunctionResolver, "_module_cache", {})
+    with patch(
+        "asynctasq.tasks.services.function_resolver._cached_import", side_effect=ModuleNotFoundError
+    ):
+        assert FunctionResolver.get_module(registered.__name__, str(path)) is registered
+        monkeypatch.delitem(sys.modules, registered.__name__)
+        assert FunctionResolver.get_module(registered.__name__, str(path)) is registered
+
+
+def test_loading_task_module_only_suppresses_duplicate_django_configuration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from django import conf
+
+    class Settings:
+        configure = MagicMock(
+            side_effect=[
+                None,
+                RuntimeError("Settings already configured"),
+                RuntimeError("unexpected configuration error"),
+            ]
+        )
+
+    settings = Settings()
+    monkeypatch.setattr(conf, "settings", settings)
+    original = FunctionResolver._patch_django_if_needed(tmp_path / "tasks.py")
+    assert original is not None
+    try:
+        settings.configure()
+        settings.configure()
+        with pytest.raises(RuntimeError, match="unexpected configuration error"):
+            settings.configure()
+    finally:
+        FunctionResolver._restore_django(original)
 
 
 class TestFunctionResolver:

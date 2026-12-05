@@ -3,6 +3,7 @@
 import asyncio
 import importlib.metadata
 from inspect import iscoroutinefunction
+import runpy
 from typing import cast
 from unittest.mock import MagicMock, patch
 
@@ -32,16 +33,22 @@ class TestVersion:
         assert hasattr(asynctasq, "__version__")
         assert isinstance(asynctasq.__version__, str)
 
-    @patch("importlib.metadata.version")
-    def test_version_fallback_on_package_not_found(self, mock_version):
-        """Test version fallback when package not found."""
-        mock_version.side_effect = importlib.metadata.PackageNotFoundError()
+    @pytest.mark.parametrize("test_distribution", ["2.0.2", None])
+    def test_version_fallback_on_package_not_found(self, test_distribution: str | None) -> None:
+        source_file = asynctasq.__file__
+        assert source_file is not None
+        missing = importlib.metadata.PackageNotFoundError
+        with patch(
+            "importlib.metadata.version",
+            side_effect=[missing("asynctasq"), test_distribution or missing("asynctasq-test")],
+        ):
+            namespace = runpy.run_path(source_file)
+        assert namespace["__version__"] == (test_distribution or "0.0.0")
 
-        # Since version is set at import time, we can't easily test the fallback
-        # without re-importing the module. The fallback logic is tested by the
-        # import-time behavior, so we'll just verify the version exists.
-        assert hasattr(asynctasq, "__version__")
-        assert isinstance(asynctasq.__version__, str)
+    def test_module_entry_point_calls_cli(self) -> None:
+        with patch("asynctasq.cli.main") as main:
+            runpy.run_module("asynctasq.__main__", run_name="__main__")
+        main.assert_called_once_with()
 
 
 class TestCleanupHooks:

@@ -437,5 +437,21 @@ class TestBuildConfig:
         assert result == mock_config
 
 
+@mark.unit
+def test_build_config_overrides_for_task_modules_endpoint_and_pool_limits() -> None:
+    args = argparse.Namespace(
+        task_modules=["application.tasks"],
+        sqs_endpoint_url="http://127.0.0.1:4566",
+        postgres_min_pool_size=2,
+        postgres_max_pool_size=5,
+    )
+    overrides = build_config_overrides(args)
+
+    assert overrides["task_modules"] == ["application.tasks"]
+    assert overrides["sqs"].endpoint_url == "http://127.0.0.1:4566"
+    assert overrides["postgres"].min_pool_size == 2
+    assert overrides["postgres"].max_pool_size == 5
+
+
 if __name__ == "__main__":
     main([__file__, "-s", "-m", "unit"])

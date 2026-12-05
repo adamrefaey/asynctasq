@@ -682,5 +682,12 @@ class TestTaskMethodChaining:
         assert result is task_instance
 
 
+@mark.unit
+def test_max_attempts_updates_the_task_and_supports_chaining() -> None:
+    task = ConcreteTask()
+    assert task.max_attempts(7) is task
+    assert task.config.get("max_attempts") == 7
+
+
 if __name__ == "__main__":
     main([__file__, "-s", "-m", "unit"])

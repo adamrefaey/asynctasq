@@ -500,5 +500,79 @@ async def test_function_arguments_share_the_async_reference_limit(monkeypatch: M
     decode.assert_not_called()
 
 
+@mark.unit
+@mark.parametrize(
+    ("overrides", "queue", "error"),
+    [
+        ({"params": {"_private": "value"}}, None, "Invalid task parameter name"),
+        ({"metadata": {"task_id": 17}}, None, "Invalid task ID"),
+        ({"metadata": {}}, "test-queue", "Task ID is required"),
+        ({"metadata": {"current_attempt": -1}}, None, "Invalid task attempt count"),
+        ({"metadata": {"max_attempts": -1}}, None, "Invalid max_attempts"),
+        ({"metadata": {"queue": "bad\nqueue"}}, None, "Invalid queue in task metadata"),
+        ({"class": f"{__name__}.MissingTask"}, None, "Task class is unavailable"),
+        ({"class": "asynctasq.tasks.AsyncTask"}, None, "must be a concrete BaseTask"),
+        ({"params": {"config": "bad"}}, None, "Task parameters contain a reserved name"),
+        ({"params": {"unexpected": "value"}}, None, "Task constructor rejected"),
+    ],
+)
+@mark.asyncio
+async def test_task_serializer_rejects_invalid_envelopes(
+    overrides: dict[str, object], queue: str | None, error: str
+) -> None:
+    codec = MsgspecSerializer()
+    message = {
+        "class": f"{__name__}.SimpleAsyncTask",
+        "params": {"value": "hello"},
+        "metadata": {},
+        **overrides,
+    }
+    with raises(InvalidTaskPayload, match=error):
+        await TaskSerializer(codec).deserialize(codec.serialize(message), queue_name=queue)
+
+
+@mark.unit
+@mark.asyncio
+async def test_signed_task_requires_a_key_to_read() -> None:
+    signed = TaskSerializer(config=Config(task_signing_key=SecretStr("12" * 32)))
+    data = signed.serialize(SimpleAsyncTask("hello"))
+
+    with raises(InvalidTaskPayload, match="signing key is required"):
+        await TaskSerializer(config=Config(task_signing_key=None)).deserialize(data)
+
+
+@mark.unit
+@mark.asyncio
+async def test_task_serializer_rejects_non_mapping_custom_decoder_result() -> None:
+    codec = AsyncMock(spec=BaseSerializer)
+    codec.deserialize.return_value = []
+
+    with raises(InvalidTaskPayload, match="must be a mapping"):
+        await TaskSerializer(codec).deserialize(b"test")
+
+
+@mark.unit
+@mark.asyncio
+async def test_deserialization_rejects_invalid_function_arguments() -> None:
+    codec = MsgspecSerializer()
+    serializer = TaskSerializer(codec)
+    message = codec.decode_data(serializer.serialize(sample_function(17)))
+    message["params"]["args"] = "invalid"
+
+    with raises(InvalidTaskPayload, match="Invalid FunctionTask arguments"):
+        await serializer.deserialize(codec.serialize(message))
+
+
+@mark.unit
+def test_serialization_rejects_a_function_that_no_longer_matches_its_wrapper(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    task = sample_function(17)
+    monkeypatch.setattr(sample_function, "__wrapped__", lambda: None)
+
+    with raises(InvalidTaskPayload, match="module scope"):
+        TaskSerializer().serialize(task)
+
+
 if __name__ == "__main__":
     main([__file__, "-s", "-m", "unit"])

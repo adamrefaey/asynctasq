@@ -1,5 +1,6 @@
 """Unit tests for asynctasq.config module."""
 
+from pydantic import SecretStr
 from pydantic_core import ValidationError
 import pytest
 
@@ -25,6 +26,20 @@ class TestConfigValidation:
         config = Config()
         # Should not raise any exception
         assert config.task_defaults.max_attempts == 3
+
+    @pytest.mark.parametrize("driver_config", [RedisConfig, MySQLConfig, PostgresConfig])
+    def test_warmup_connections_must_be_nonnegative(self, driver_config) -> None:
+        with pytest.raises(ValidationError, match="warmup_connections cannot be negative"):
+            driver_config(warmup_connections=-1)
+
+    @pytest.mark.parametrize("driver_config", [RedisConfig, RabbitMQConfig])
+    def test_delayed_task_interval_must_be_positive(self, driver_config) -> None:
+        with pytest.raises(ValidationError, match="delayed_task_interval must be positive"):
+            driver_config(delayed_task_interval=0)
+
+    def test_rejects_invalid_signing_keys(self) -> None:
+        with pytest.raises(ValidationError, match="must be 64 hexadecimal characters"):
+            Config(task_signing_key=SecretStr("g" * 64))
 
     @pytest.mark.parametrize("invalid_value", [-1, -5])
     def test_default_max_attempts_validation(self, invalid_value):

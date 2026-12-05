@@ -463,5 +463,31 @@ class TestMonitoringServiceGetAllQueueNames:
         assert result == []
 
 
+@mark.unit
+@mark.asyncio
+async def test_worker_stats_tolerate_unrepresentable_heartbeat() -> None:
+    driver = MagicMock(spec=BaseDriver)
+    driver.get_worker_stats = AsyncMock(
+        return_value=[
+            {"worker_id": "test-worker", "status": "idle", "last_heartbeat": float("inf")}
+        ]
+    )
+
+    (worker,) = await MonitoringService(driver).get_worker_stats()
+    assert worker.worker_id == "test-worker"
+    assert worker.last_heartbeat is None
+
+
+@mark.unit
+@mark.asyncio
+async def test_get_task_infos_passes_filters_and_pagination_to_repository() -> None:
+    service = MonitoringService(MagicMock(spec=BaseDriver))
+    get_infos = AsyncMock(return_value=([], 15))
+    service._task_repository.get_task_infos = get_infos
+
+    assert await service.get_task_infos(status="pending", queue="q", limit=2, offset=3) == ([], 15)
+    get_infos.assert_awaited_once_with(status="pending", queue="q", limit=2, offset=3)
+
+
 if __name__ == "__main__":
     main([__file__, "-s", "-m", "unit"])

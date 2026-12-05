@@ -28,6 +28,18 @@ class TestRegistryEntry:
         assert entry._original_close is None
         assert not entry._patched
 
+    def test_cleanup_continues_after_callback_cancellation(self) -> None:
+        cancelled = AsyncMock(side_effect=asyncio.CancelledError)
+        finished = MagicMock()
+        with asyncio.Runner() as runner:
+            entry = _RegistryEntry(runner.get_loop())
+            entry.add_callback(cancelled)
+            entry.add_callback(finished)
+            entry._run_cleanup_sync()
+
+        cancelled.assert_awaited_once()
+        finished.assert_called_once()
+
     def test_add_callback(self):
         """Test adding callbacks."""
         mock_loop = MagicMock()
