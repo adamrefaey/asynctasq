@@ -5,24 +5,8 @@ This module provides a unified hook architecture that allows:
 - User-defined custom type handlers
 - Pre-serialization and post-deserialization processing
 
-Example:
-    >>> from asynctasq.serializers.hooks import TypeHook, HookRegistry
-    >>>
-    >>> class MoneyHook(TypeHook[Money]):
-    ...     type_key = "__money__"
-    ...     target_type = Money
-    ...
-    ...     def can_encode(self, obj: Any) -> bool:
-    ...         return isinstance(obj, Money)
-    ...
-    ...     def encode(self, obj: Money) -> dict[str, Any]:
-    ...         return {"amount": str(obj.amount), "currency": obj.currency}
-    ...
-    ...     def decode(self, data: dict[str, Any]) -> Money:
-    ...         return Money(Decimal(data["amount"]), data["currency"])
-    >>>
-    >>> registry = HookRegistry()
-    >>> registry.register(MoneyHook())
+A custom hook encodes its value in a mapping containing its unique type_key.
+Register the hook on the serializers used by the producer and worker.
 """
 
 from abc import ABC, abstractmethod

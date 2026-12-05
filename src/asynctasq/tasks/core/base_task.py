@@ -56,15 +56,14 @@ class BaseTask(ABC):
             # Send email logic
             return f"Sent to {self.to}"
 
-    # Usage - uses config defaults
-    task_id = await SendEmail(to="user@example.com", subject="Hi").dispatch()
-
-    # Override defaults with method chaining
-    task_id = await SendEmail(to="admin@example.com", subject="Alert")
-        .max_attempts(10)
-        .timeout(60)
-        .retry_after(120)
-        .dispatch()
+    async def enqueue_email() -> str:
+        return await (
+            SendEmail(to="admin@example.com", subject="Alert")
+            .max_attempts(10)
+            .timeout(60)
+            .retry_after(120)
+            .dispatch()
+        )
     ```
     """
 

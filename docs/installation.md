@@ -1,85 +1,28 @@
 # Installation
 
-## Table of Contents
+AsyncTasQ requires Python 3.12 or later. Install the extra for the queue backend you use on both producers and workers. For the default Redis backend, add `redis` and provide a running Redis server.
 
-- [Installation](#installation)
-  - [Table of Contents](#table-of-contents)
-  - [Requirements](#requirements)
-  - [Using uv (Recommended)](#using-uv-recommended)
-  - [Using pip](#using-pip)
-
-## Requirements
-
-- **Python 3.12+** (required)
-
-## Using uv (Recommended)
-
-[uv](https://github.com/astral-sh/uv) is a fast Python package installer and resolver.
-
-```bash
-# Basic installation
-uv add asynctasq
-
-# With specific drivers
-uv add "asynctasq[redis]"      # Redis support
-uv add "asynctasq[postgres]"   # PostgreSQL support
-uv add "asynctasq[mysql]"      # MySQL support
-uv add "asynctasq[rabbitmq]"   # RabbitMQ support
-uv add "asynctasq[sqs]"        # AWS SQS support
-
-# With ORM support
-uv add "asynctasq[sqlalchemy]" # SQLAlchemy
-uv add "asynctasq[django]"     # Django
-uv add "asynctasq[tortoise]"   # Tortoise ORM
-
-# With framework integrations
-uv add "asynctasq[fastapi]"    # FastAPI integration
-
-# With monitoring support (real-time events)
-uv add "asynctasq[monitor]"    # Redis Pub/Sub for events
-
-# With Redis and the platform's event loop accelerator
-uv add "asynctasq[redis,fast-loop]"
-
-# Complete installation with all features
-uv add "asynctasq[all]"
+```sh
+uv add "asynctasq[redis]"
 ```
 
-## Using pip
+With pip, run the equivalent command in your virtual environment.
 
-```bash
-# Basic installation
-pip install asynctasq
-
-# With specific drivers
-pip install "asynctasq[redis]"
-pip install "asynctasq[postgres]"
-pip install "asynctasq[mysql]"
-pip install "asynctasq[rabbitmq]"
-pip install "asynctasq[sqs]"
-
-# With ORM support
-pip install "asynctasq[sqlalchemy]"
-pip install "asynctasq[django]"
-pip install "asynctasq[tortoise]"
-
-# With framework integrations
-pip install "asynctasq[fastapi]"
-
-# With monitoring support
-pip install "asynctasq[monitor]"
-
-# With Redis and the platform's event loop accelerator
-pip install "asynctasq[redis,fast-loop]"
-
-# Complete installation
-pip install "asynctasq[all]"
+```sh
+python -m pip install "asynctasq[redis]"
 ```
 
-The `fast-loop` extra installs uvloop on Linux and macOS or Winloop on Windows on supported CPython builds. The `all` extra includes it. With a base or driver-only install, AsyncTasQ uses standard asyncio unless you have installed the accelerator separately. [Event loop integration](event-loop-integration.md#pattern-2-using-asynctasqs-runner)
+## Extras
 
-**Next Steps:**
+| Extra | What it installs |
+| --- | --- |
+| `redis`, `postgres`, `mysql`, `rabbitmq`, `sqs` | Client dependencies for the corresponding [queue driver](queue-drivers.md) |
+| `sqlalchemy`, `django`, `tortoise` | Integration with the corresponding [ORM](orm-integrations.md). Install its database client separately if needed. |
+| `fastapi` | [FastAPI integration](framework-integrations.md). Install an ASGI server separately. |
+| `monitor` | Redis client for [event publication](monitoring.md) when using another backend |
+| `fast-loop` | uvloop on Linux and macOS or Winloop on Windows, on CPython. AsyncTasQ's runner uses standard asyncio when the accelerator is absent. |
+| `all` | All extras, including `fast-loop` on supported platforms |
 
-1. **Configuration:** Set up your queue driver via [Environment Variables Guide](environment-variables.md)
-2. **Task Definitions:** Learn how to define tasks in [Task Definitions](task-definitions.md)
-3. **Running Workers:** Start processing tasks with [Running Workers](running-workers.md)
+Combine the extras you need in one requirement, for example `uv add "asynctasq[postgres,fastapi]"`. Add `fast-loop` to opt into acceleration for [AsyncTasQ-managed loops](event-loop-integration.md).
+
+After installing, [configure your backend](environment-variables.md), [define a task](task-definitions.md), and [start a worker](running-workers.md). For a tested end-to-end Redis example, see the [quick start](../README.md#quick-start).

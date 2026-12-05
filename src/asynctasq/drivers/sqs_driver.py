@@ -322,20 +322,10 @@ class SQSDriver(BaseDriver):
         self._receipt_handles.discard(queue_name, receipt_handle)
 
     async def mark_failed(self, queue_name: str, receipt_handle: bytes) -> None:
-        """Mark task as permanently failed (delete from queue).
+        """Delete a terminal failure using the original delivery receipt.
 
-        Args:
-            queue_name: Name of the queue
-            receipt_handle: Task data (as bytes) from dequeue()
-
-        Implementation:
-            SQS doesn't have a separate failed queue mechanism in this driver.
-            This method deletes the message from the queue, effectively marking it as failed.
-            For dead-letter queue support, configure DLQ at the SQS queue level.
-
-        Note:
-            Idempotent - safe to call multiple times.
-            Cleans up receipt handle from cache.
+        SQS redrive policy applies to repeated receives before deletion.
+        Record terminal application failures in a task failure hook or event consumer.
         """
         if self.client is None:
             await self.connect()

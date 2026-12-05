@@ -1,63 +1,24 @@
-# Test Infrastructure
+# Integration test infrastructure
 
-Docker-based test infrastructure for asynctasq integration tests.
+Run from the repository root with Docker and the Compose plugin. The [Compose file](docker-compose.yml) defines the same services as the Linux CI jobs.
 
-## Services
-
-- **PostgreSQL** (port 5432) - Database driver and ORM integration tests
-- **MySQL** (port 3306) - Database driver and ORM integration tests
-- **Redis** (port 6379) - Redis driver integration tests
-- **RabbitMQ** (port 5672, management 15672) - RabbitMQ driver integration tests
-- **Moto** (port 4566) - AWS SQS driver integration tests
-
-## Quick Start
-
-```bash
-# Start all services and run migrations
-just docker-up
-
-# Stop all services
-just docker-down
-
-# Restart services
-just docker-restart
+```sh
+uv sync --locked --all-extras --group dev
+docker compose -f tests/infrastructure/docker-compose.yml up --wait --wait-timeout 150
+uv run --locked --all-extras python -m pytest tests/integration -o addopts='' -q
+docker compose -f tests/infrastructure/docker-compose.yml down
 ```
 
-## Schema Initialization
+For both unit and integration tests, run `just ci` while the services are up. To diagnose a service startup failure, run `docker compose -f tests/infrastructure/docker-compose.yml logs SERVICE` with a service name from the table.
 
-### Queue Tables (task_queue, dead_letter_queue)
-Created automatically by the `asynctasq migrate` command:
-- Runs automatically via `just docker-up`
-- Also runs automatically before tests via `tests/conftest.py`
-- Idempotent and safe to re-run
+| Service | Loopback port | Test access |
+| --- | --- | --- |
+| `redis` | 6379 | Default local Redis URL |
+| `postgres` | 5432 | Database `test_db`, user and password `test` |
+| `mysql` | 3306 | Database `test_db`, user and password `test` |
+| `rabbitmq` | 5672 (AMQP), 15672 (management) | User and password `test` |
+| `sqs` | 4566 | Moto SQS endpoint with test credentials |
 
-### ORM Test Tables
-Created automatically during Docker container initialization:
-- **PostgreSQL**: `postgres-init/orm-tables.sql`
-- **MySQL**: `mysql-init/orm-tables.sql`
+The session fixture in [`tests/conftest.py`](../conftest.py) runs the PostgreSQL and MySQL queue migrations when integration tests are collected. The database images load the [PostgreSQL](postgres-init/orm-tables.sql) and [MySQL](mysql-init/orm-tables.sql) ORM fixtures on first initialization. Use `down --volumes` only to reset the local test data and rerun database initialization.
 
-Test tables include:
-- `sqlalchemy_test_users` - SQLAlchemy ORM tests
-- `sqlalchemy_test_user_sessions` - SQLAlchemy composite PK tests
-- `django_test_products` - Django ORM tests
-- `tortoise_test_orders` - Tortoise ORM tests
-
-## Directory Structure
-
-```
-infrastructure/
-├── docker-compose.yml          # Service definitions
-├── postgres-init/
-│   └── orm-tables.sql         # PostgreSQL ORM test tables
-├── mysql-init/
-│   └── orm-tables.sql         # MySQL ORM test tables
-└── rabbitmq.conf              # RabbitMQ configuration
-```
-
-## Notes
-
-- Queue tables use the official migration tool (single source of truth)
-- ORM tables are test-specific fixtures (not part of asynctasq)
-- All initialization is automated - no manual setup required
-- Containers persist data between restarts for faster iteration
-- Use `docker-compose down -v` to completely reset (remove volumes)
+[`verify_release_install.py`](verify_release_install.py) checks the wheel's version, event loop, architecture, and basic client behavior in the release workflow.

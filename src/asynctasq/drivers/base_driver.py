@@ -179,10 +179,9 @@ class BaseDriver(ABC):
             Result may be approximate for distributed systems (e.g., SQS).
             Should not be used for strict guarantees.
 
-            Driver limitations:
-            - Redis: Exact counts for ready/delayed, in-flight not tracked (always 0)
-            - PostgreSQL/MySQL: Exact counts for all categories
-            - SQS: Approximate counts for all categories
+            Redis counts in-flight deliveries from its leases and legacy processing lists.
+            RabbitMQ counts in-flight deliveries held by this driver instance.
+            Amazon SQS returns estimates.
         """
         ...
 
