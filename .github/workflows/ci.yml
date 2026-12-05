@@ -275,14 +275,16 @@ jobs:
 
   update-badges:
     needs: render-badges
+    if: github.repository == 'adamrefaey/asynctasq'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      BADGE_BRANCH: codex/ci-badges
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/heads/main
-          fetch-depth: 0
+          ref: refs/heads/${{ env.BADGE_BRANCH }}
           persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -290,35 +292,36 @@ jobs:
           name: badges
           path: ${{ runner.temp }}/badges
 
-      - name: Update the CI badge files
+      - name: Publish the CI badges
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if ! git diff --quiet "$GITHUB_SHA" HEAD -- . \
-            ':(exclude).github/tests.svg' ':(exclude).github/coverage.svg'; then
+          badges="$RUNNER_TEMP/badges"
+          if cmp -s "$badges/tests.svg" tests.svg && \
+            cmp -s "$badges/coverage.svg" coverage.svg; then
+            exit 0
+          fi
+          main_head="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main_head" != "$GITHUB_SHA" ]]; then
             echo "The CI run predates changes on main"
             exit 0
           fi
-          badges="$RUNNER_TEMP/badges"
-          if cmp -s "$badges/tests.svg" .github/tests.svg && \
-            cmp -s "$badges/coverage.svg" .github/coverage.svg; then
-            exit 0
-          fi
-          # GitHub signs the commit and checks that main still points to the inspected HEAD.
-          jq -n --arg repository "$GITHUB_REPOSITORY" --arg head "$(git rev-parse HEAD)" \
+          # GitHub signs the commit and rejects it if the badge branch has moved.
+          jq -n --arg repository "$GITHUB_REPOSITORY" --arg branch "$BADGE_BRANCH" \
+            --arg head "$(git rev-parse HEAD)" \
             --rawfile tests "$badges/tests.svg" --rawfile coverage "$badges/coverage.svg" '
               {
                 query: "mutation($input: CreateCommitOnBranchInput!) {
                   createCommitOnBranch(input: $input) { commit { oid } }
                 }",
                 variables: {input: {
-                  branch: {repositoryNameWithOwner: $repository, branchName: "main"},
+                  branch: {repositoryNameWithOwner: $repository, branchName: $branch},
                   expectedHeadOid: $head,
                   message: {headline: "chore: update CI badges"},
                   fileChanges: {additions: [
-                    {path: ".github/tests.svg", contents: ($tests | @base64)},
-                    {path: ".github/coverage.svg", contents: ($coverage | @base64)}
+                    {path: "tests.svg", contents: ($tests | @base64)},
+                    {path: "coverage.svg", contents: ($coverage | @base64)}
                   ]}
                 }}
               }

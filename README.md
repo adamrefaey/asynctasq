@@ -1,7 +1,7 @@
 # AsyncTasQ
 
-[![Tests](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/tests.svg)](https://github.com/adamrefaey/asynctasq/actions/workflows/ci.yml)
-[![Coverage](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/coverage.svg)](https://github.com/adamrefaey/asynctasq/actions/workflows/ci.yml)
+[![Tests](https://raw.githubusercontent.com/adamrefaey/asynctasq/refs/heads/codex/ci-badges/tests.svg)](https://github.com/adamrefaey/asynctasq/actions/workflows/ci.yml)
+[![Coverage](https://raw.githubusercontent.com/adamrefaey/asynctasq/refs/heads/codex/ci-badges/coverage.svg)](https://github.com/adamrefaey/asynctasq/actions/workflows/ci.yml)
 [![Python Version](https://raw.githubusercontent.com/adamrefaey/asynctasq/main/.github/python-version.svg)](https://www.python.org/downloads/)
 [![PyPI Version](https://img.shields.io/pypi/v/asynctasq)](https://pypi.org/project/asynctasq/)
 
