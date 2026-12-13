@@ -159,3 +159,6 @@ CLAUDE.MD
 *.db
 *.sqlite
 coverage-unit.xml
+
+
+docs/plans/
