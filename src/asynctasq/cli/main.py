@@ -4,8 +4,12 @@ import argparse
 import logging
 import sys
 
+from asynctasq.core.postgres_results import TaskNotFoundError
+from asynctasq.drivers._postgres_jobs import PostgresJobSchemaError
+
 from .commands.migrate import MigrationError, run_migrate
 from .commands.publish import run_publish
+from .commands.tasks import run_tasks
 from .commands.worker import run_worker
 from .config import build_config
 from .parser import create_parser
@@ -26,6 +30,7 @@ def run_command(args: argparse.Namespace) -> None:
         "worker": run_worker,
         "migrate": run_migrate,
         "publish": run_publish,
+        "tasks": run_tasks,
     }
 
     handler = command_handlers.get(args.command)
@@ -49,6 +54,9 @@ def main() -> None:
         sys.exit(0)
     except MigrationError as e:
         logger.error(str(e))
+        sys.exit(1)
+    except (PostgresJobSchemaError, TaskNotFoundError) as e:
+        print(e, file=sys.stderr)
         sys.exit(1)
     except Exception as e:
         logger.exception(f"Command failed: {e}")

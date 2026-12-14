@@ -111,6 +111,7 @@ class PostgresConfig(BaseSettings):
         ASYNCTASQ_POSTGRES_DSN: PostgreSQL connection DSN
         ASYNCTASQ_POSTGRES_QUEUE_TABLE: Queue table name (default: task_queue)
         ASYNCTASQ_POSTGRES_DEAD_LETTER_TABLE: Dead letter table name (default: dead_letter_queue)
+        ASYNCTASQ_POSTGRES_DURABLE_TABLE: Dedicated table that enables durable jobs
         ASYNCTASQ_POSTGRES_MIN_POOL_SIZE: Minimum pool size (default: 10)
         ASYNCTASQ_POSTGRES_MAX_POOL_SIZE: Maximum pool size (default: 10)
         ASYNCTASQ_POSTGRES_WARMUP_CONNECTIONS: Pre-establish N connections on startup (default: 0)
@@ -127,6 +128,7 @@ class PostgresConfig(BaseSettings):
     dsn: str = Field(default="postgresql://test:test@localhost:5432/test_db", repr=False)
     queue_table: str = "task_queue"
     dead_letter_table: str = "dead_letter_queue"
+    durable_table: str | None = None
     min_pool_size: int = 10
     max_pool_size: int = 10
     warmup_connections: int = 0  # Pre-establish connections to avoid cold-start latency
@@ -135,6 +137,11 @@ class PostgresConfig(BaseSettings):
     @classmethod
     def validate_tables(cls, value: str) -> str:
         return validate_table_name(value)
+
+    @field_validator("durable_table")
+    @classmethod
+    def validate_durable_table(cls, value: str | None) -> str | None:
+        return validate_table_name(value) if value is not None else None
 
     @field_validator("min_pool_size")
     @classmethod

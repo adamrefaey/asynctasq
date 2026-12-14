@@ -11,8 +11,10 @@ Testing Strategy:
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from hashlib import sha256
 from unittest.mock import AsyncMock
 
+from msgspec import msgpack
 from pydantic import SecretStr
 from pytest import MonkeyPatch, main, mark, raises
 
@@ -110,6 +112,33 @@ class TestTaskSerializerSerialize:
         assert b"FunctionTask" in result
         assert b"func-task-789" in result
         assert b"sample_function" in result
+
+    def test_keyed_durable_submission_encodes_once_with_the_v1_fingerprint(
+        self, monkeypatch: MonkeyPatch
+    ) -> None:
+        codec = MsgspecSerializer()
+        serializer = TaskSerializer(codec)
+        task = sample_function({"second": "value", "first": "value"})
+        options = {"delay": 30, "max_attempts": 2, "retry_strategy": "fixed"}
+        comparison = serializer._envelope(task, "test-queue")
+        for key in ("task_id", "current_attempt", "dispatched_at"):
+            del comparison["metadata"][key]
+        comparison["metadata"].update(options)
+        encoded = msgpack.decode(codec.serialize(comparison))
+        expected = sha256(msgpack.encode(msgspec_serializer._canonical_msgpack(encoded))).digest()
+
+        calls = 0
+        serialize = MsgspecSerializer.serialize
+
+        def count_calls(self, obj):
+            nonlocal calls
+            calls += 1
+            return serialize(self, obj)
+
+        monkeypatch.setattr(MsgspecSerializer, "serialize", count_calls)
+        _, _, fingerprint = serializer._durable_message(task, "test-queue", options, keyed=True)
+        assert fingerprint == expected
+        assert calls == 1
 
     def test_serialize_preserves_config(self) -> None:
         # Arrange

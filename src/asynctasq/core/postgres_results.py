@@ -1,0 +1,227 @@
+"""Submit and read tasks in an application's durable PostgreSQL table."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
+from math import isfinite
+from typing import TYPE_CHECKING, Any, Self
+from uuid import UUID
+
+from asynctasq.config import Config
+from asynctasq.drivers._postgres_jobs import PostgresJobSchemaError, postgres_job_store
+from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
+
+from .dispatcher import Dispatcher
+from .driver_factory import DriverFactory
+
+if TYPE_CHECKING:
+    from asynctasq.serializers import BaseSerializer
+    from asynctasq.tasks import BaseTask
+
+
+class TaskStatus(StrEnum):
+    """Persisted states of a durable task."""
+
+    QUEUED = "queued"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class TaskInspection:
+    """Task metadata without the input envelope or encoded result."""
+
+    task_id: str
+    task_name: str
+    queue: str
+    status: TaskStatus
+    current_attempt: int
+    max_attempts: int
+    created_at: datetime
+    available_at: datetime
+    finished_at: datetime | None
+    error_code: str | None
+    error_message: str | None
+
+
+class TaskNotFoundError(LookupError):
+    """The task ID is invalid or absent from the client's durable table."""
+
+
+class TaskFailedError(RuntimeError):
+    """The worker committed a failed outcome."""
+
+    def __init__(self, task_id: str, code: str, summary: str) -> None:
+        self.task_id = task_id
+        self.code = code
+        self.summary = summary
+        super().__init__(f"Task {task_id} failed ({code}). {summary}")
+
+
+class TaskResultTimeoutError(TimeoutError):
+    """The deadline for waiting on a result expired."""
+
+
+class TaskResultDecodeError(ValueError):
+    """The stored result exceeds the size limit or could not be decoded."""
+
+
+@dataclass(frozen=True, slots=True)
+class TaskHandle:
+    """A durable task ID bound to an open result client."""
+
+    id: str
+    _client: PostgresResultClient = field(repr=False)
+
+    async def status(self) -> TaskStatus:
+        """Read the current persisted task state."""
+        return (await self._client.inspect(self.id)).status
+
+    async def result(self, timeout: float | None = None) -> Any:
+        """Wait for the committed result, with an optional timeout in seconds."""
+        return await self._client._result(self.id, timeout)
+
+
+def _task_uuid(task_id: str) -> UUID:
+    try:
+        return UUID(task_id)
+    except (AttributeError, TypeError, ValueError):
+        raise TaskNotFoundError("Invalid durable task ID. Expected a UUID.") from None
+
+
+class PostgresResultClient:
+    """Read and submit tasks using the configured durable PostgreSQL table.
+
+    Use as an async context manager or call `aclose()` in the owning event loop.
+    Pass the worker's serializer when it uses a custom codec.
+    """
+
+    def __init__(
+        self,
+        config: Config | None = None,
+        *,
+        serializer: BaseSerializer | None = None,
+        poll_interval: float = 0.2,
+    ) -> None:
+        if not isfinite(poll_interval) or poll_interval <= 0:
+            raise ValueError("The result polling interval must be positive and finite")
+
+        config = config if config is not None else Config.get()
+        if config.postgres.durable_table is None:
+            raise PostgresJobSchemaError(
+                "Set ASYNCTASQ_POSTGRES_DURABLE_TABLE to use PostgreSQL durable results."
+            )
+        self._driver = DriverFactory.create("postgres", config)
+        store = postgres_job_store(self._driver)
+        assert store is not None
+        self._store = store
+        self._dispatcher = Dispatcher(self._driver, serializer, config=config)
+        self._serializer = self._dispatcher.serializer
+        self._poll_interval = poll_interval
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._closed = False
+
+    def _check_loop(self) -> None:
+        if self._closed:
+            raise RuntimeError("The PostgreSQL result client is closed")
+        loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not loop:
+            raise RuntimeError("The PostgreSQL result client is in use on another event loop")
+        self._loop = loop
+
+    async def __aenter__(self) -> Self:
+        self._check_loop()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the client's database pool."""
+        if not self._closed:
+            self._check_loop()
+            self._closed = True
+            await self._driver.disconnect()
+
+    def handle(self, task_id: str) -> TaskHandle:
+        """Reopen a task ID for this table, with lookup deferred until a read."""
+        return TaskHandle(str(_task_uuid(task_id)), self)
+
+    async def submit(
+        self,
+        task: BaseTask,
+        queue: str | None = None,
+        delay: int | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> TaskHandle:
+        """Commit a task to this client's table and return its handle."""
+        self._check_loop()
+        task_id = await self._dispatcher._dispatch(
+            task, queue, delay, idempotency_key=idempotency_key, driver=self._driver
+        )
+        return TaskHandle(task_id, self)
+
+    async def inspect(self, task_id: str) -> TaskInspection:
+        """Read metadata by public task ID without loading the task or result."""
+        self._check_loop()
+        job_id = _task_uuid(task_id)
+        row = await self._store.inspect(job_id)
+        if row is None:
+            raise TaskNotFoundError(f"Unknown durable task ID {job_id}")
+        return TaskInspection(
+            task_id=str(row["task_id"]),
+            task_name=row["task_name"],
+            queue=row["queue_name"],
+            status=TaskStatus(row["status"]),
+            current_attempt=row["current_attempt"],
+            max_attempts=row["max_attempts"],
+            created_at=row["created_at"],
+            available_at=row["available_at"],
+            finished_at=row["finished_at"],
+            error_code=row["error_code"],
+            error_message=row["error_message"],
+        )
+
+    async def _result(self, task_id: str, timeout: float | None) -> Any:
+        if timeout is not None and (not isfinite(timeout) or timeout < 0):
+            raise ValueError("The result timeout must be nonnegative and finite")
+        job_id = _task_uuid(task_id)
+        deadline = asyncio.timeout(timeout)
+        try:
+            async with deadline:
+                while True:
+                    self._check_loop()
+                    row = await self._store.outcome(job_id)
+                    if row is None:
+                        raise TaskNotFoundError(f"Unknown durable task ID {job_id}")
+                    if row["status"] == TaskStatus.SUCCEEDED:
+                        return await self._decode_result(row["result"])
+                    if row["status"] == TaskStatus.FAILED:
+                        raise TaskFailedError(str(job_id), row["error_code"], row["error_message"])
+                    await asyncio.sleep(self._poll_interval)
+        except TimeoutError:
+            if deadline.expired():
+                raise TaskResultTimeoutError(
+                    f"Timed out waiting for durable task {job_id}"
+                ) from None
+            raise
+
+    async def _decode_result(self, data: bytes | None) -> Any:
+        if data is None:
+            raise TaskResultDecodeError("Stored task result exceeds the encoded size limit")
+        serializer = self._serializer
+        try:
+            if type(serializer) is MsgspecSerializer:
+                result = await serializer.restore_params(serializer.decode_data(data))
+            else:
+                result = await serializer.deserialize(data)
+            return result["result"]
+        except TimeoutError:
+            raise
+        except Exception as error:
+            raise TaskResultDecodeError("Could not decode the stored task result") from error

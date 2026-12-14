@@ -220,6 +220,19 @@ def _encode_types(obj: Any, enc_hook: Any, native: bool = False) -> Any:
 _EXT_DECODED_TYPES: Final[tuple[type, ...]] = (datetime, date, UUID, Decimal, set, frozenset)
 
 
+def _canonical_msgpack(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _canonical_msgpack(value[key]) for key in sorted(value, key=msgspec_msgpack.encode)
+        }
+    if isinstance(value, list):
+        return [_canonical_msgpack(item) for item in value]
+    if isinstance(value, Ext) and value.code in (_EXT_SET, _EXT_FROZENSET):
+        items = [_canonical_msgpack(item) for item in msgspec_msgpack.decode(value.data)]
+        return Ext(value.code, msgspec_msgpack.encode(sorted(items, key=msgspec_msgpack.encode)))
+    return value
+
+
 def _create_enc_hook(registry: HookRegistry) -> Any:
     """Encode custom types and preserve primary-key types in ORM references."""
     find_encoder = registry.find_encoder
@@ -395,6 +408,12 @@ class MsgspecSerializer(BaseSerializer):
         """
         processed = _encode_types(obj, self._enc_hook)
         return self._encoder.encode(processed)
+
+    def _stable_bytes(self, data: bytes, metadata: dict[str, Any]) -> bytes:
+        """Canonicalize encoded inputs without invoking application decoding hooks."""
+        envelope = msgspec_msgpack.decode(data)
+        envelope["metadata"] = metadata
+        return msgspec_msgpack.encode(_canonical_msgpack(envelope))
 
     async def deserialize(self, data: bytes) -> dict[str, Any]:
         """Deserialize msgpack bytes back to task data dict.

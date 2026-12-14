@@ -48,6 +48,8 @@ Use the `ASYNCTASQ_POSTGRES_` or `ASYNCTASQ_MYSQL_` prefix.
 
 Set the DSN explicitly outside local tests. Both pool sizes must be positive and the minimum must be at most the maximum. [SQL setup and TLS](queue-drivers.md#sql-schema-setup)
 
+Set `ASYNCTASQ_POSTGRES_DURABLE_TABLE` to opt in to durable PostgreSQL jobs. It defaults to unset. Use a dedicated table name and the same setting on the producer, migration command, and worker. [Durable PostgreSQL jobs](postgres-job-lifecycle.md#enable-durable-jobs)
+
 ## RabbitMQ
 
 | Variable | Default |

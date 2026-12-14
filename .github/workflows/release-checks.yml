@@ -103,6 +103,13 @@ jobs:
         if: runner.os == 'Linux'
         run: docker compose -f tests/infrastructure/docker-compose.yml up --wait --wait-timeout 150
 
+      - name: Verify durable PostgreSQL results from the installed wheel
+        if: runner.os == 'Linux'
+        run: |
+          wheels=(dist/asynctasq-*.whl)
+          uv run --no-project --isolated --no-build --with "${wheels[0]}[postgres]" \
+            python -I tests/infrastructure/verify_postgres_wheel.py
+
       - name: Run tests on the installed accelerator
         run: |
           uv run --no-sync python -I tests/infrastructure/verify_release_install.py "$FAST_LOOP" "$UV_PYTHON_ARCH"

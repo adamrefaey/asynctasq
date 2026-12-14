@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from hashlib import sha256
 import hmac
 import inspect
 from sys import maxsize
@@ -57,11 +58,10 @@ class TaskSerializer:
         return codec
 
     def serialize(self, task: BaseTask, *, queue_name: str | None = None) -> bytes:
-        """Serialize task to bytes.
+        """Serialize a task and apply its configured signature and size limit."""
+        return self._seal(self.serializer.serialize(self._envelope(task, queue_name)))
 
-        Returns:
-            Serialized task data
-        """
+    def _envelope(self, task: BaseTask, queue_name: str | None) -> dict[str, Any]:
         config = task.config
         dispatched_at = task._dispatched_at
         metadata: dict[str, Any] = {
@@ -93,18 +93,51 @@ class TaskSerializer:
             }
 
         task_type = type(task)
-        task_data: dict[str, Any] = {
+        return {
             "class": f"{wire_module_name(task_type.__module__)}.{task_type.__name__}",
             "params": params,
             "metadata": metadata,
         }
 
-        data = self.serializer.serialize(task_data)
+    def _seal(self, data: bytes) -> bytes:
         if self._signer is None:
             self._check_size(len(data))
             return data
         self._check_size(len(data) + _SIGNATURE_END)
         return b"".join((_SIGNATURE_PREFIX, self._signature(data), data))
+
+    def _durable_message(
+        self,
+        task: BaseTask,
+        queue_name: str,
+        execution_options: dict[str, Any],
+        *,
+        keyed: bool,
+    ) -> tuple[bytes, str, bytes | None]:
+        envelope = self._envelope(task, queue_name)
+        serializer = self.serializer
+        metadata = envelope["metadata"]
+        metadata["current_attempt"] = 0
+        body = serializer.serialize(envelope)
+        payload = self._seal(body)
+        task_name = envelope["class"]
+        if "func_module" in metadata:
+            task_name = f"{metadata['func_module']}.{metadata['func_name']}"
+
+        if not keyed:
+            return payload, task_name, None
+
+        stable_metadata = {
+            key: value
+            for key, value in metadata.items()
+            if key not in ("task_id", "current_attempt", "dispatched_at")
+        }
+        stable_metadata.update(execution_options)
+        if type(serializer) is MsgspecSerializer:
+            encoded = serializer._stable_bytes(body, stable_metadata)
+        else:
+            encoded = serializer.serialize({**envelope, "metadata": stable_metadata})
+        return payload, task_name, sha256(encoded).digest()
 
     def _signature(self, data: bytes | memoryview) -> bytes:
         assert self._signer is not None
@@ -160,7 +193,13 @@ class TaskSerializer:
             raise InvalidTaskPayload("Only functions registered with @task can run from the queue")
         return wrapper
 
-    async def deserialize(self, task_data: bytes, *, queue_name: str | None = None) -> BaseTask:
+    async def deserialize(
+        self,
+        task_data: bytes,
+        *,
+        queue_name: str | None = None,
+        expected_task_id: str | None = None,
+    ) -> BaseTask:
         """Deserialize bytes to task instance.
 
         Returns:
@@ -192,6 +231,8 @@ class TaskSerializer:
             raise InvalidTaskPayload("Invalid task ID")
         if queue_name is not None and task_id is None:
             raise InvalidTaskPayload("Task ID is required")
+        if expected_task_id is not None and task_id != expected_task_id:
+            raise InvalidTaskPayload("Task ID does not match the claimed job")
         current_attempt = metadata.get("current_attempt", 0)
         if type(current_attempt) is not int or current_attempt < 0:
             raise InvalidTaskPayload("Invalid task attempt count")

@@ -127,6 +127,7 @@ class TestDriverFactoryCreate:
             max_pool_size=20,
             keep_completed_tasks=False,
             warmup_connections=0,
+            durable_table=None,
         )
         assert result == mock_instance
 
@@ -538,6 +539,7 @@ class TestDriverFactoryParameterPassing:
             max_pool_size=10,  # Default
             keep_completed_tasks=False,
             warmup_connections=0,
+            durable_table=None,
         )
         assert result == mock_instance
 
@@ -624,6 +626,7 @@ class TestDriverFactoryConfigIntegration:
                 dsn="postgresql://test:test@testhost:5432/testdb",
                 queue_table="test_queue",
                 dead_letter_table="test_dlq",
+                durable_table="test_durable_jobs",
                 min_pool_size=15,
                 max_pool_size=50,
             ),
@@ -651,6 +654,7 @@ class TestDriverFactoryConfigIntegration:
             max_pool_size=50,
             keep_completed_tasks=False,
             warmup_connections=0,
+            durable_table="test_durable_jobs",
         )
         assert result == mock_instance
 
@@ -908,7 +912,11 @@ class TestDriverFactoryParameterized:
             (
                 "postgres",
                 "PostgresDriver",
-                {"postgres_min_pool_size": 1, "postgres_max_pool_size": 1},
+                {
+                    "postgres_dsn": "postgresql://test:test@localhost:5432/test_db",
+                    "postgres_min_pool_size": 1,
+                    "postgres_max_pool_size": 1,
+                },
                 {
                     "dsn": "postgresql://test:test@localhost:5432/test_db",
                     "queue_table": "task_queue",
@@ -918,6 +926,7 @@ class TestDriverFactoryParameterized:
                     "max_pool_size": 1,
                     "keep_completed_tasks": False,
                     "warmup_connections": 0,
+                    "durable_table": None,
                 },
             ),
             # MySQL with pool size boundaries

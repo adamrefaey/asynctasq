@@ -23,6 +23,8 @@ Note:
 
 import asyncio
 from collections.abc import AsyncGenerator
+from multiprocessing import get_context
+import os
 from time import time
 from uuid import uuid4
 
@@ -30,12 +32,41 @@ import asyncpg
 from pytest import fixture, main, mark
 import pytest_asyncio
 
+from asynctasq.config import Config
+from asynctasq.core.dispatcher import Dispatcher
+from asynctasq.core.worker import Worker
 from asynctasq.drivers.postgres_driver import PostgresDriver
+from asynctasq.tasks import AsyncTask
+from asynctasq.tasks.services.serializer import TaskSerializer
 
 # Test configuration
 POSTGRES_DSN = "postgresql://test:test@localhost:5432/test_db"
 TEST_QUEUE_TABLE = f"test_queue_{uuid4().hex[:8]}"
 TEST_DLQ_TABLE = f"test_dlq_{uuid4().hex[:8]}"
+RETRY_CRASH_EXIT_CODE = 71
+
+
+class _RetryCrashTask(AsyncTask):
+    async def execute(self) -> None:
+        raise RuntimeError("Fail the first delivery so the worker publishes a retry")
+
+
+class _CrashBeforeAckDriver(PostgresDriver):
+    async def ack(self, queue_name: str, receipt_handle: bytes) -> None:
+        # Exit the child before the acknowledgment SQL and without worker cleanup.
+        os._exit(RETRY_CRASH_EXIT_CODE)
+
+
+def _run_worker_that_crashes_before_ack(dsn: str, queue_table: str, dead_letter_table: str) -> None:
+    driver = _CrashBeforeAckDriver(
+        dsn=dsn,
+        queue_table=queue_table,
+        dead_letter_table=dead_letter_table,
+        min_pool_size=1,
+        max_pool_size=1,
+    )
+    worker = Worker(driver, concurrency=1, max_tasks=1, config=Config())
+    asyncio.run(worker.start(handle_signals=False))
 
 
 @fixture(scope="session")
@@ -1134,6 +1165,61 @@ class TestPostgresDriverWithRealPostgres:
             f"SELECT COUNT(*) FROM {TEST_DLQ_TABLE} WHERE queue_name = $1", "default"
         )
         assert dlq_count == 1
+
+    @mark.asyncio
+    async def test_retry_crash_after_publish_leaves_two_deliveries(
+        self, postgres_driver: PostgresDriver, postgres_conn: asyncpg.Connection
+    ) -> None:
+        """Reproduce the queue-only retry crash window against PostgreSQL."""
+        queue = "default"
+        config = Config()
+        task = _RetryCrashTask().max_attempts(2).retry_after(0)
+        task_id = await Dispatcher(postgres_driver, config=config).dispatch(task, queue=queue)
+
+        worker_process = get_context("spawn").Process(
+            target=_run_worker_that_crashes_before_ack,
+            args=(
+                postgres_driver.dsn,
+                postgres_driver.queue_table,
+                postgres_driver.dead_letter_table,
+            ),
+        )
+        worker_process.start()
+        try:
+            await asyncio.to_thread(worker_process.join, 15)
+            assert worker_process.exitcode == RETRY_CRASH_EXIT_CODE, (
+                "The worker did not reach acknowledgment after publishing its retry"
+            )
+        finally:
+            if worker_process.is_alive():
+                worker_process.kill()
+                await asyncio.to_thread(worker_process.join)
+            worker_process.close()
+
+        # Only the committed retry is ready while the original lease is still live.
+        ready = await postgres_driver.get_queue_size(
+            queue, include_delayed=False, include_in_flight=False
+        )
+        assert ready == 1
+        expired = await postgres_conn.execute(
+            f"""
+            UPDATE {TEST_QUEUE_TABLE}
+            SET locked_until = NOW() - INTERVAL '1 second'
+            WHERE queue_name = $1 AND status = 'processing' AND locked_until > NOW()
+            """,
+            queue,
+        )
+        assert expired == "UPDATE 1"
+
+        original = await postgres_driver.dequeue(queue)
+        retry = await postgres_driver.dequeue(queue)
+        assert original is not None
+        assert retry is not None
+        assert await postgres_driver.dequeue(queue) is None
+
+        serializer = TaskSerializer(config=config)
+        assert await serializer.get_task_id(original, queue) == task_id
+        assert await serializer.get_task_id(retry, queue) == task_id
 
     @mark.asyncio
     @mark.parametrize("settle", ["ack", "nack", "mark_failed"])

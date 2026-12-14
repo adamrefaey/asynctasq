@@ -30,6 +30,8 @@ After the older workers stop, recover abandoned deliveries from legacy `queue:<n
 
 Use a supported PostgreSQL release and set `ASYNCTASQ_POSTGRES_DSN` to a `postgresql://` connection URL. Remote connections default to `verify-full` when the DSN and `PGSSLMODE` leave the TLS mode unset. Use `sslmode=verify-full` with `sslrootcert` for a private CA. [PostgreSQL support policy](https://www.postgresql.org/support/versioning/)
 
+Set `ASYNCTASQ_POSTGRES_DURABLE_TABLE` to enable transactional retries and retained job outcomes in a dedicated table. [Durable PostgreSQL setup](postgres-job-lifecycle.md#enable-durable-jobs) · [Runnable results example](examples/postgres-results.md)
+
 ## MySQL driver
 
 Use a supported MySQL release with InnoDB and `SKIP LOCKED`. Set `ASYNCTASQ_MYSQL_DSN` to a `mysql://` connection URL. Remote connections verify TLS and hostname by default. Set `ssl_ca=/path/to/ca.pem` in the DSN query for a private CA. The pool uses autocommit. Use an explicit transaction when grouping statements on a connection you acquire directly.

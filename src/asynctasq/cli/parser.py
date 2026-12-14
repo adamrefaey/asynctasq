@@ -7,6 +7,43 @@ from asynctasq.drivers import DRIVERS
 from .utils import DEFAULT_CONCURRENCY, DEFAULT_QUEUE
 
 
+def _positive_int(value: str) -> int:
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
+
+
+def _add_postgres_args(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_argument_group("PostgreSQL options")
+    group.add_argument(
+        "--postgres-dsn",
+        help="PostgreSQL connection DSN (default: 'postgresql://test:test@localhost:5432/test_db')",
+    )
+    group.add_argument(
+        "--postgres-queue-table",
+        help="PostgreSQL queue table name (default: 'task_queue')",
+    )
+    group.add_argument(
+        "--postgres-dead-letter-table",
+        help="PostgreSQL dead letter table name (default: 'dead_letter_queue')",
+    )
+    group.add_argument(
+        "--postgres-durable-table",
+        help="Enable durable PostgreSQL jobs in a dedicated table",
+    )
+    group.add_argument(
+        "--postgres-min-pool-size",
+        type=int,
+        help="PostgreSQL minimum connection pool size (default: 10)",
+    )
+    group.add_argument(
+        "--postgres-max-pool-size",
+        type=int,
+        help="PostgreSQL maximum connection pool size (default: 10)",
+    )
+
+
 def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None = None) -> None:
     """Add common driver configuration arguments to a parser.
 
@@ -74,33 +111,7 @@ def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None 
         help="AWS secret access key (default: from AWS_SECRET_ACCESS_KEY env var)",
     )
 
-    # PostgreSQL options
-    postgres_group = parser.add_argument_group("PostgreSQL options")
-    postgres_group.add_argument(
-        "--postgres-dsn",
-        type=str,
-        help="PostgreSQL connection DSN (default: 'postgresql://test:test@localhost:5432/test_db')",
-    )
-    postgres_group.add_argument(
-        "--postgres-queue-table",
-        type=str,
-        help="PostgreSQL queue table name (default: 'task_queue')",
-    )
-    postgres_group.add_argument(
-        "--postgres-dead-letter-table",
-        type=str,
-        help="PostgreSQL dead letter table name (default: 'dead_letter_queue')",
-    )
-    postgres_group.add_argument(
-        "--postgres-min-pool-size",
-        type=int,
-        help="PostgreSQL minimum connection pool size (default: 10)",
-    )
-    postgres_group.add_argument(
-        "--postgres-max-pool-size",
-        type=int,
-        help="PostgreSQL maximum connection pool size (default: 10)",
-    )
+    _add_postgres_args(parser)
 
     # MySQL options
     mysql_group = parser.add_argument_group("MySQL options")
@@ -288,6 +299,29 @@ def create_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Force migration even if tables already exist (default: False)",
     )
+
+    tasks_parser = subparsers.add_parser(
+        "tasks", help="Inspect and expire durable PostgreSQL tasks"
+    )
+    task_commands = tasks_parser.add_subparsers(dest="task_command", required=True)
+    inspect_parser = task_commands.add_parser("inspect", help="Read task metadata by ID")
+    inspect_parser.set_defaults(driver="postgres")
+    inspect_parser.add_argument("task_id", metavar="TASK_ID", help="Public task UUID")
+    _add_postgres_args(inspect_parser)
+
+    prune_parser = task_commands.add_parser("prune", help="Delete a batch of finished tasks")
+    prune_parser.set_defaults(driver="postgres")
+    prune_parser.add_argument(
+        "--older-than",
+        type=_positive_int,
+        required=True,
+        metavar="SECONDS",
+        help="Age measured from completion",
+    )
+    prune_parser.add_argument(
+        "--limit", type=_positive_int, default=1000, help="Maximum rows to delete (default: 1000)"
+    )
+    _add_postgres_args(prune_parser)
 
     # Publish subcommand
     publish_parser = subparsers.add_parser(

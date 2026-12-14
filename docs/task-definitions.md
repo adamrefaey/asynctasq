@@ -44,7 +44,7 @@ Dispatch it with `await SummarizeReport(report_id="daily").dispatch()`. A custom
 | CPU-bound synchronous code | `def` with `@task(process=True)` | `SyncProcessTask` | Process pool |
 | CPU-bound code with an async API | `async def` with `@task(process=True)` | `AsyncProcessTask` | Event loop in a child process |
 
-Use public keyword names that leave task methods and attributes available. For example, use `report_id` and `request_timeout`, since `config` and `timeout` are reserved. Pass serializable inputs such as IDs and small value objects. Initialize clients needed by process tasks in the child process. Keep task outputs picklable when crossing a process boundary. Store any result your application needs in its own durable store.
+Use public keyword names that leave task methods and attributes available. For example, use `report_id` and `request_timeout`, since `config` and `timeout` are reserved. Pass serializable inputs such as IDs and small value objects. Initialize clients needed by process tasks in the child process. Keep task outputs picklable when crossing a process boundary. Retain task outputs with the opt-in PostgreSQL results client or a durable store in your application. [Durable PostgreSQL results](examples/postgres-results.md)
 
 ## Task configuration
 

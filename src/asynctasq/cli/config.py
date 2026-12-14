@@ -73,6 +73,8 @@ def build_config_overrides(args: argparse.Namespace) -> dict[str, Any]:
         postgres_overrides["queue_table"] = args.postgres_queue_table
     if hasattr(args, "postgres_dead_letter_table") and args.postgres_dead_letter_table is not None:
         postgres_overrides["dead_letter_table"] = args.postgres_dead_letter_table
+    if getattr(args, "postgres_durable_table", None) is not None:
+        postgres_overrides["durable_table"] = args.postgres_durable_table
     if hasattr(args, "postgres_min_pool_size") and args.postgres_min_pool_size is not None:
         postgres_overrides["min_pool_size"] = args.postgres_min_pool_size
     if hasattr(args, "postgres_max_pool_size") and args.postgres_max_pool_size is not None:

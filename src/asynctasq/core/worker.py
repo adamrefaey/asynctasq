@@ -16,6 +16,13 @@ from rich.panel import Panel
 from rich.table import Table
 
 from asynctasq.config import Config
+from asynctasq.drivers._postgres_jobs import (
+    MAX_RESULT_BYTES,
+    ExpiredPostgresJob,
+    JobFailure,
+    PostgresJobClaim,
+    postgres_job_store,
+)
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.drivers.retry_utils import calculate_retry_delay
 from asynctasq.monitoring import EventRegistry, EventType, TaskEvent, WorkerEvent
@@ -78,6 +85,7 @@ class Worker:
             raise ValueError("Worker heartbeat_interval must be positive and finite")
 
         self.queue_driver = queue_driver
+        self._postgres_jobs = postgres_job_store(queue_driver)
         self.queues = list(queues) if queues else ["default"]
         self.concurrency = concurrency
         self._poll_seconds = (
@@ -165,6 +173,8 @@ class Worker:
                     self._active_workers.add(self)
                     resources.push_async_callback(self._cleanup)
                     await self.queue_driver.connect()
+                    if self._postgres_jobs is not None:
+                        await self._postgres_jobs.ready()
                     start_delayed_processor = getattr(
                         self.queue_driver, "start_delayed_processor", None
                     )
@@ -320,6 +330,20 @@ class Worker:
                     await asyncio.sleep(0.1)
                 continue
             task_data, queue_name = fetch_result
+            if isinstance(task_data, ExpiredPostgresJob):
+                self._tasks_processed += 1
+                EventRegistry.emit_nowait(
+                    TaskEvent(
+                        event_type=EventType.TASK_FAILED,
+                        task_id=str(task_data.task_id),
+                        task_name=task_data.task_name,
+                        queue=queue_name,
+                        worker_id=self.worker_id,
+                        attempt=task_data.attempts,
+                        error=JobFailure.LEASE_EXPIRED.summary,
+                    )
+                )
+                continue
             if not self._running:
                 await self._nack(queue_name, task_data)
                 break
@@ -333,7 +357,9 @@ class Worker:
         if not task.cancelled() and (error := task.exception()) is not None:
             logger.error("Task handler exited unexpectedly", exc_info=error)
 
-    async def _fetch_task(self) -> tuple[bytes, str] | None:
+    async def _fetch_task(
+        self,
+    ) -> tuple[bytes | PostgresJobClaim | ExpiredPostgresJob, str] | None:
         """Fetch next available task from configured queues in priority order.
 
         Iterates through queues in order until a task is found. Returns None if all queues
@@ -341,11 +367,13 @@ class Worker:
 
         Returns
         -------
-        tuple[bytes, str] | None
-            Tuple of (serialized_task_data, queue_name) or None if no tasks available
+        tuple[bytes | PostgresJobClaim | ExpiredPostgresJob, str] | None
+            A delivery or recovered failure, and its queue.
         """
         for queue_name in self.queues:
-            if self._poll_seconds:
+            if self._postgres_jobs is not None:
+                task_data = await self._postgres_jobs.claim(queue_name)
+            elif self._poll_seconds:
                 task_data = await self.queue_driver.dequeue(
                     queue_name, poll_seconds=self._poll_seconds
                 )
@@ -355,8 +383,12 @@ class Worker:
                 return (task_data, queue_name)
         return None
 
-    async def _process_task(self, task_data: bytes, queue_name: str) -> None:
+    async def _process_task(self, task_data: bytes | PostgresJobClaim, queue_name: str) -> None:
         """Deserialize, execute, and settle one queue delivery."""
+        if isinstance(task_data, PostgresJobClaim):
+            await self._process_durable_job(task_data)
+            return
+
         start_time = datetime.now(UTC)
         try:
             task = await self._deserialize_task(task_data, queue_name)
@@ -374,18 +406,7 @@ class Worker:
             return
 
         task.mark_attempt_started()
-        if not EventRegistry._disabled:
-            logger.info("Processing task %s: %s", task._task_id, type(task).__name__)
-            EventRegistry.emit_nowait(
-                TaskEvent(
-                    event_type=EventType.TASK_STARTED,
-                    task_id=task._task_id,
-                    task_name=type(task).__name__,
-                    queue=queue_name,
-                    worker_id=self.worker_id,
-                    attempt=task.current_attempt,
-                )
-            )
+        self._emit_task_started(task, queue_name)
 
         try:
             await self._task_executor.execute(task)
@@ -400,6 +421,27 @@ class Worker:
             await self._handle_task_failure(task, error, queue_name, start_time, task_data)
             return
 
+        self._emit_task_completed(task, queue_name, start_time)
+        await self._ack(queue_name, task_data, task._task_id)
+        self._tasks_processed += 1
+
+    def _emit_task_started(self, task: BaseTask, queue_name: str) -> None:
+        assert task._task_id is not None
+        if not EventRegistry._disabled:
+            logger.info("Processing task %s: %s", task._task_id, type(task).__name__)
+            EventRegistry.emit_nowait(
+                TaskEvent(
+                    event_type=EventType.TASK_STARTED,
+                    task_id=task._task_id,
+                    task_name=type(task).__name__,
+                    queue=queue_name,
+                    worker_id=self.worker_id,
+                    attempt=task.current_attempt,
+                )
+            )
+
+    def _emit_task_completed(self, task: BaseTask, queue_name: str, start_time: datetime) -> None:
+        assert task._task_id is not None
         if not EventRegistry._disabled:
             EventRegistry.emit_nowait(
                 TaskEvent(
@@ -412,8 +454,105 @@ class Worker:
                 )
             )
             logger.info("Task %s completed successfully", task._task_id)
-        await self._ack(queue_name, task_data, task._task_id)
-        self._tasks_processed += 1
+
+    async def _process_durable_job(self, claim: PostgresJobClaim) -> None:
+        store = self._postgres_jobs
+        assert store is not None
+        start_time = datetime.now(UTC)
+        try:
+            task = await self._task_serializer.deserialize(
+                claim.payload, queue_name=claim.queue, expected_task_id=str(claim.task_id)
+            )
+        except InvalidTaskPayload:
+            if await store.finish(claim, failure=JobFailure.INVALID_PAYLOAD, before_start=True):
+                self._tasks_processed += 1
+                logger.warning("Rejected durable job %s on queue %r", claim.task_id, claim.queue)
+            return
+        except Exception:
+            logger.warning(
+                "Could not deserialize durable job %s. Deferring delivery.", claim.task_id
+            )
+            await store.reschedule(claim, max(1, claim.retry_delay), before_start=True)
+            return
+
+        attempt = await store.start(claim)
+        if attempt is None:
+            return
+        task._current_attempt = attempt
+        task.config["max_attempts"] = claim.max_attempts
+        task.config["retry_delay"] = claim.retry_delay
+        self._emit_task_started(task, claim.queue)
+
+        try:
+            value = await self._task_executor.execute(task)
+        except Exception as error:
+            await self._handle_durable_execution_failure(claim, task, error)
+            return
+
+        try:
+            result = self.serializer.serialize({"result": value})
+            if len(result) > MAX_RESULT_BYTES:
+                raise ValueError("Durable job result exceeds the encoded size limit")
+        except Exception as error:
+            await self._fail_durable_job(claim, task, JobFailure.RESULT_ENCODING, error)
+            return
+
+        if await store.finish(claim, result=result):
+            self._tasks_processed += 1
+            self._emit_task_completed(task, claim.queue, start_time)
+
+    async def _handle_durable_execution_failure(
+        self, claim: PostgresJobClaim, task: BaseTask, error: Exception
+    ) -> None:
+        store = self._postgres_jobs
+        assert store is not None
+        failure = (
+            JobFailure.EXECUTION_TIMEOUT
+            if isinstance(error, TimeoutError)
+            else JobFailure.EXECUTION_ERROR
+        )
+        if self._task_executor.should_retry(task, error):
+            delay = calculate_retry_delay(
+                claim.retry_strategy, claim.retry_delay, task.current_attempt
+            )
+            if await store.reschedule(claim, delay):
+                EventRegistry.emit_nowait(
+                    TaskEvent(
+                        event_type=EventType.TASK_REENQUEUED,
+                        task_id=str(claim.task_id),
+                        task_name=type(task).__name__,
+                        queue=claim.queue,
+                        worker_id=self.worker_id,
+                        attempt=task.current_attempt,
+                        error=failure.summary,
+                    )
+                )
+            return
+        await self._fail_durable_job(claim, task, failure, error)
+
+    async def _fail_durable_job(
+        self,
+        claim: PostgresJobClaim,
+        task: BaseTask,
+        failure: JobFailure,
+        error: Exception,
+    ) -> None:
+        store = self._postgres_jobs
+        assert store is not None
+        if await store.finish(claim, failure=failure):
+            self._tasks_processed += 1
+            EventRegistry.emit_nowait(
+                TaskEvent(
+                    event_type=EventType.TASK_FAILED,
+                    task_id=str(claim.task_id),
+                    task_name=type(task).__name__,
+                    queue=claim.queue,
+                    worker_id=self.worker_id,
+                    attempt=task.current_attempt,
+                    error=failure.summary,
+                )
+            )
+            await self._task_executor.handle_failed(task, error)
 
     async def _settle(
         self,
@@ -446,9 +585,13 @@ class Worker:
                 exc_info=True,
             )
 
-    async def _nack(self, queue_name: str, task_data: bytes) -> None:
+    async def _nack(self, queue_name: str, task_data: bytes | PostgresJobClaim) -> None:
         try:
-            await self._settle(self.queue_driver.nack, queue_name, task_data)
+            if isinstance(task_data, PostgresJobClaim):
+                assert self._postgres_jobs is not None
+                await self._postgres_jobs.reschedule(task_data, 0, before_start=True)
+            else:
+                await self._settle(self.queue_driver.nack, queue_name, task_data)
         except Exception:
             logger.exception("Failed to return task delivery to queue %r", queue_name)
 

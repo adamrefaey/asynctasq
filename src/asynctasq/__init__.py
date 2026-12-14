@@ -31,6 +31,16 @@ from asynctasq.config import (
 # Core
 from asynctasq.core.dispatcher import Dispatcher, cleanup
 from asynctasq.core.driver_factory import DriverFactory
+from asynctasq.core.postgres_results import (
+    PostgresResultClient,
+    TaskFailedError,
+    TaskHandle,
+    TaskInspection,
+    TaskNotFoundError,
+    TaskResultDecodeError,
+    TaskResultTimeoutError,
+    TaskStatus,
+)
 from asynctasq.core.worker import Worker
 
 # Integrations
@@ -183,6 +193,15 @@ __all__ = [
     "Worker",
     "cleanup",
     "init",
+    # Durable PostgreSQL results
+    "PostgresResultClient",
+    "TaskHandle",
+    "TaskInspection",
+    "TaskStatus",
+    "TaskNotFoundError",
+    "TaskFailedError",
+    "TaskResultTimeoutError",
+    "TaskResultDecodeError",
     # Task Types
     "AsyncTask",
     "SyncTask",

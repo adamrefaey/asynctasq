@@ -6,6 +6,7 @@ import argparse
 import logging
 from typing import Any
 
+from asynctasq.drivers._postgres_jobs import PostgresJobSchema, PostgresJobSchemaError
 from asynctasq.drivers._sql import (
     mysql_connection_kwargs,
     postgres_connection_kwargs,
@@ -30,6 +31,12 @@ class PostgresMigrator:
         """
         self.queue_table = validate_table_name(config.postgres.queue_table)
         self.dead_letter_table = validate_table_name(config.postgres.dead_letter_table)
+        table = config.postgres.durable_table
+        self.durable = (
+            PostgresJobSchema(table, self.queue_table, self.dead_letter_table)
+            if table is not None
+            else None
+        )
 
     async def check_table_exists(self, conn: Any, table_name: str) -> bool:
         """Check if a table exists in the database.
@@ -61,6 +68,9 @@ class PostgresMigrator:
         Returns:
             Dictionary with verification results
         """
+        if self.durable is not None:
+            return {"durable_job_table": await self.durable.current_relation(conn) is not None}
+
         results = {}
 
         # Check queue table
@@ -155,7 +165,15 @@ class PostgresMigrator:
         Raises:
             Exception: If migration fails
         """
-        statements = await self.get_migration_sql()
+        if self.durable is not None and not dry_run:
+            await self.durable.migrate(conn)
+            return
+
+        statements = (
+            await self.durable.plan(conn)
+            if self.durable is not None
+            else await self.get_migration_sql()
+        )
 
         if dry_run:
             logger.info("🔍 Dry-run mode: Showing SQL statements that would be executed")
@@ -356,15 +374,17 @@ async def _run_postgres_migration(config: Any, dry_run: bool, force: bool) -> No
     """
     import asyncpg
 
-    migrator = PostgresMigrator(config)
-
-    logger.info("🚀 PostgreSQL Schema Migration")
-    logger.info(f"  Queue table: {config.postgres.queue_table}")
-    logger.info(f"  Dead letter table: {config.postgres.dead_letter_table}")
-    logger.info("")
-
     conn = None
     try:
+        migrator = PostgresMigrator(config)
+        logger.info("🚀 PostgreSQL Schema Migration")
+        if migrator.durable is None:
+            logger.info("  Queue table: %s", migrator.queue_table)
+            logger.info("  Dead letter table: %s", migrator.dead_letter_table)
+        else:
+            logger.info("  Durable job table: %s", migrator.durable.table)
+        logger.info("")
+
         # Use single connection instead of pool for one-time operation
         conn = await asyncpg.connect(**postgres_connection_kwargs(config.postgres.dsn))
 
@@ -397,15 +417,20 @@ async def _run_postgres_migration(config: Any, dry_run: bool, force: bool) -> No
 
         if all(verification.values()):
             logger.info("✅ Migration successful! Schema verified.")
-            logger.info(f"   ✓ Queue table: {config.postgres.queue_table}")
-            logger.info(f"   ✓ Queue index: idx_{config.postgres.queue_table}_lookup")
-            logger.info(f"   ✓ Dead letter table: {config.postgres.dead_letter_table}")
+            if migrator.durable is None:
+                logger.info("   ✓ Queue table: %s", migrator.queue_table)
+                logger.info("   ✓ Queue index: idx_%s_lookup", migrator.queue_table)
+                logger.info("   ✓ Dead letter table: %s", migrator.dead_letter_table)
+            else:
+                logger.info("   ✓ Durable job table: %s", migrator.durable.table)
         else:
             missing = [k for k, v in verification.items() if not v]
             raise MigrationError(f"Schema verification failed. Missing: {', '.join(missing)}")
 
     except MigrationError:
         raise
+    except PostgresJobSchemaError as error:
+        raise MigrationError(str(error)) from error
     except asyncpg.PostgresError as e:
         error_msg = str(e)
         if "does not exist" in error_msg:

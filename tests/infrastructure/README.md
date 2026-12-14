@@ -22,3 +22,13 @@ For both unit and integration tests, run `just ci` while the services are up. To
 The session fixture in [`tests/conftest.py`](../conftest.py) runs the PostgreSQL and MySQL queue migrations when integration tests are collected. The database images load the [PostgreSQL](postgres-init/orm-tables.sql) and [MySQL](mysql-init/orm-tables.sql) ORM fixtures on first initialization. Use `down --volumes` only to reset the local test data and rerun database initialization.
 
 [`verify_release_install.py`](verify_release_install.py) checks the wheel's version, event loop, architecture, and basic client behavior in the release workflow.
+
+With PostgreSQL running, use [`verify_postgres_wheel.py`](verify_postgres_wheel.py) to test the
+durable results example from a built wheel. Replace the path below with the wheel produced by
+`uv build --wheel`. The check creates a dedicated table and runs the producer, worker, and
+result reader as separate processes.
+
+```sh
+uv run --no-project --isolated --no-build --with "/path/to/asynctasq.whl[postgres]" \
+  python -I tests/infrastructure/verify_postgres_wheel.py
+```

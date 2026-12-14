@@ -5,6 +5,11 @@ from typing import TYPE_CHECKING
 import uuid
 
 from asynctasq.config import Config
+from asynctasq.drivers._postgres_jobs import (
+    PostgresJobStore,
+    PostgresJobSubmission,
+    postgres_job_store,
+)
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.monitoring import EventRegistry, EventType, TaskEvent
 from asynctasq.serializers import BaseSerializer
@@ -90,6 +95,8 @@ class Dispatcher:
         task: "BaseTask",
         queue: str | None = None,
         delay: int | None = None,
+        *,
+        idempotency_key: str | None = None,
     ) -> str:
         """Dispatch a task to the queue.
 
@@ -97,16 +104,29 @@ class Dispatcher:
             task: BaseTask instance to dispatch
             queue: Queue name (overrides task.config.get("queue") if set)
             delay: Delay in seconds (overrides task._delay_seconds if set)
+            idempotency_key: Optional submission key for durable PostgreSQL jobs
 
         Returns:
             Task ID (UUID string)
         """
+        return await self._dispatch(task, queue, delay, idempotency_key=idempotency_key)
+
+    async def _dispatch(
+        self,
+        task: "BaseTask",
+        queue: str | None,
+        delay: int | None,
+        *,
+        idempotency_key: str | None,
+        driver: BaseDriver | None = None,
+    ) -> str:
         loop = asyncio.get_running_loop()
         if self._owner_loop is not None and self._owner_loop is not loop:
             raise RuntimeError("This dispatcher is in use on another event loop")
 
         # Generate task ID
-        task_id = str(uuid.uuid4())
+        submission_id = uuid.uuid4()
+        task_id = str(submission_id)
         task._task_id = task_id
         task._dispatched_at = datetime.now(UTC)
 
@@ -118,26 +138,32 @@ class Dispatcher:
             delay_seconds = getattr(task, "_delay_seconds", None) or 0
 
         # Get driver and serialize task
-        driver = self._get_driver(task)
+        if driver is None:
+            driver = self._get_driver(task)
         if self._owner_loop is None:
             self._attach(loop, id(self) if self._owns_driver or self._driver_cache else None)
         driver_type = driver.__class__.__name__
-        serialized_task = self._task_serializer.serialize(task, queue_name=target_queue)
-
-        # Get visibility_timeout and max_attempts from task config or use defaults
-        config = self._config or Config.get()
-        visibility_timeout = task.config.get("visibility_timeout", 3600)
-        max_attempts = task.config.get("max_attempts", config.task_defaults.max_attempts)
-
-        # Enqueue with current attempt number, visibility timeout, and max_attempts
-        await driver.enqueue(
-            target_queue,
-            serialized_task,
-            delay_seconds,
-            task._current_attempt,
-            visibility_timeout,
-            max_attempts,
-        )
+        store = postgres_job_store(driver)
+        if store is not None:
+            stored_id, inserted = await self._submit_durable(
+                store, submission_id, task, target_queue, delay_seconds, idempotency_key
+            )
+            if not inserted:
+                if task._task_id == task_id:
+                    task._task_id = str(stored_id)
+                return str(stored_id)
+        else:
+            if idempotency_key is not None:
+                raise ValueError("Submission keys require a PostgreSQL durable table")
+            config = self._config or Config.get()
+            await driver.enqueue(
+                target_queue,
+                self._task_serializer.serialize(task, queue_name=target_queue),
+                delay_seconds,
+                task._current_attempt,
+                task.config.get("visibility_timeout", 3600),
+                task.config.get("max_attempts", config.task_defaults.max_attempts),
+            )
 
         if not EventRegistry._disabled:
             EventRegistry.emit_nowait(
@@ -159,6 +185,58 @@ class Dispatcher:
         )
 
         return task_id
+
+    async def _submit_durable(
+        self,
+        store: PostgresJobStore,
+        task_id: uuid.UUID,
+        task: "BaseTask",
+        queue: str,
+        delay: int,
+        idempotency_key: str | None,
+    ) -> tuple[uuid.UUID, bool]:
+        if idempotency_key is not None and (
+            not idempotency_key.isprintable() or len(idempotency_key.encode()) > 256
+        ):
+            raise ValueError("The submission key must be printable and at most 256 UTF-8 bytes")
+
+        defaults = (self._config or Config.get()).task_defaults
+        max_attempts = task.config.get("max_attempts", defaults.max_attempts)
+        retry_delay = task.config.get("retry_delay", defaults.retry_delay)
+        visibility_timeout = task.config.get("visibility_timeout", 3600)
+        if max_attempts < 0 or retry_delay < 0 or visibility_timeout < 1:
+            raise ValueError("Durable jobs require a positive lease and nonnegative retry settings")
+
+        max_attempts = max(1, max_attempts)
+        delay = max(0, delay)
+        strategy = "fixed" if defaults.retry_strategy == "fixed" else "exponential"
+        payload, task_name, fingerprint = self._task_serializer._durable_message(
+            task,
+            queue,
+            {
+                "max_attempts": max_attempts,
+                "retry_delay": retry_delay,
+                "visibility_timeout": visibility_timeout,
+                "delay": delay,
+                "retry_strategy": strategy,
+            },
+            keyed=idempotency_key is not None,
+        )
+        return await store.submit(
+            PostgresJobSubmission(
+                task_id=task_id,
+                queue=queue,
+                task_name=task_name,
+                payload=payload,
+                delay=delay,
+                visibility_timeout=visibility_timeout,
+                max_attempts=max_attempts,
+                retry_delay=retry_delay,
+                retry_strategy=strategy,
+                idempotency_key=idempotency_key,
+                fingerprint=fingerprint,
+            )
+        )
 
 
 # An outside-loop lookup caches the dispatcher until it is first used.

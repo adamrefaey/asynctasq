@@ -115,6 +115,7 @@ class DriverFactory:
                     max_pool_size=config.postgres.max_pool_size,
                     keep_completed_tasks=config.repository.keep_completed_tasks,
                     warmup_connections=config.postgres.warmup_connections,
+                    durable_table=config.postgres.durable_table,
                 )
             case "mysql":
                 try:

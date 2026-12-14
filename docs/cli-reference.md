@@ -6,6 +6,8 @@ Run these commands from your project directory using the Python environment wher
 python -m asynctasq --help
 python -m asynctasq worker --help
 python -m asynctasq migrate --help
+python -m asynctasq tasks inspect --help
+python -m asynctasq tasks prune --help
 python -m asynctasq publish --help
 ```
 
@@ -37,9 +39,38 @@ python -m asynctasq migrate --driver mysql --dry-run
 
 - Choose the backend with `--driver`. The migration default is always `postgres`.
 - `--dry-run` connects to the selected database and prints schema statements without applying them.
-- `--force` runs the creation statements even when the schema check passes. This is a schema initializer. For changes to existing tables, use your database migration tooling.
+- `--force` runs schema setup even when the initial check passes.
+- With `ASYNCTASQ_POSTGRES_DURABLE_TABLE` set, the command applies the versioned durable schema in the current PostgreSQL schema. [Durable lifecycle](postgres-job-lifecycle.md#enable-durable-jobs)
 
 See [SQL schema setup](queue-drivers.md#sql-schema-setup) for table names, DSN format, and TLS.
+
+## Task inspection
+
+Set the same PostgreSQL DSN and durable table your producer uses, then pass the UUID returned
+by `dispatch()` or `TaskHandle.id`.
+
+```sh
+python -m asynctasq tasks inspect "$task_id"
+```
+
+The command prints JSON with the task state, queue, attempt counts, timestamps, and any sanitized
+failure summary. Unknown task IDs produce an error and exit status 1. Use the result client to
+retrieve a task's return value. [Durable PostgreSQL example](examples/postgres-results.md)
+
+## Task retention
+
+Prune finished durable jobs when their results and submission keys have served their retention
+window. This command removes up to 1,000 rows completed at least seven days ago and reports the
+deleted count as JSON.
+
+```sh
+python -m asynctasq tasks prune --older-than 604800 --limit 1000
+```
+
+Set `--older-than` in seconds and repeat the command for additional batches. Running, queued,
+and delayed jobs stay eligible. A submission key becomes reusable when its job is pruned.
+Grant the maintenance role `USAGE` on the schema and `SELECT` and `DELETE` on the durable table.
+[Durable lifecycle](postgres-job-lifecycle.md#submission-keys-and-retention)
 
 ## Publish command
 

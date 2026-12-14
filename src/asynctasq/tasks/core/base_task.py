@@ -323,8 +323,10 @@ class BaseTask(ABC):
         self.config = {**self.config, "visibility_timeout": seconds}
         return self
 
-    async def dispatch(self) -> str:
+    async def dispatch(self, *, idempotency_key: str | None = None) -> str:
         """Dispatch task to queue backend for asynchronous execution.
+
+        An optional idempotency key is supported in PostgreSQL durable mode.
 
         Returns
         -------
@@ -335,4 +337,7 @@ class BaseTask(ABC):
 
         # Pass driver override to get_dispatcher if set
         driver = self.config.get("driver")
-        return await get_dispatcher(driver).dispatch(self)
+        dispatcher = get_dispatcher(driver)
+        if idempotency_key is None:
+            return await dispatcher.dispatch(self)
+        return await dispatcher.dispatch(self, idempotency_key=idempotency_key)

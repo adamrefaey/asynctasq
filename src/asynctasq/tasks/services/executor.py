@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 # Import Config at module level to avoid repeated imports
 from asynctasq.config import Config
@@ -68,7 +68,7 @@ class TaskExecutor:
         self.repository = repository
         self._config = config
 
-    async def execute(self, task: BaseTask, timeout: float | None = None) -> None:
+    async def execute(self, task: BaseTask, timeout: float | None = None) -> Any:
         """Execute task with timeout (framework entry point).
 
         Wraps task.run() with timeout. Caller handles exceptions.
@@ -83,9 +83,8 @@ class TaskExecutor:
         effective_timeout = timeout if timeout is not None else task.config.get("timeout")
 
         if effective_timeout:
-            await asyncio.wait_for(task.run(), timeout=effective_timeout)
-        else:
-            await task.run()
+            return await asyncio.wait_for(task.run(), timeout=effective_timeout)
+        return await task.run()
 
     def should_retry(self, task: BaseTask, exception: Exception) -> bool:
         """Determine if task should retry after exception.
