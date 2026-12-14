@@ -141,47 +141,42 @@ version 1 upgrades, and bounded retention.
 
 ## v2.1 candidate compatibility
 
-The initial local release checks on 2026-12-13 and 2026-12-14 used a wheel and source distribution
-built from the v2.1 working tree with the existing `2.0.3` package metadata. The production and TestPyPI
-candidate distributions passed strict Twine checks. Rebuilding from the production source
-distribution produced identical wheel contents. The installed TestPyPI wheel reported its
-distribution version. All five driver extras and the FastAPI, monitoring, SQLAlchemy, Django, and
-Tortoise extras passed isolated installation and import checks.
+All ten hosted jobs passed on 2026-12-14 for the `2.1.0` candidate at `d58fb1d`, using Python 3.12
+and 3.15 on each target. Every job tested the installed wheel with asyncio and the platform's
+accelerated loop. [GitHub Actions release checks](https://github.com/adamrefaey/asynctasq/actions/runs/49270479573)
 
-| Target | Python | Result |
-| --- | --- | --- |
-| macOS 27.2.1 arm64 | 3.12, 3.13, 3.14, 3.15 | 1,680 unit tests passed per version. Isolated asyncio and uvloop wheel checks passed on all four. |
-| macOS arm64 integration | 3.12 | 248 driver, process, and ORM integration tests passed with PostgreSQL 19.0, MySQL 26.10.0, and Redis 8.12.2. All 45 SQS tests passed against Moto 5.2.6. |
-| Ubuntu 24.04 arm64 | 3.12, 3.15 | All 2,051 tests passed per version. Isolated asyncio, uvloop, and durable PostgreSQL wheel checks passed. |
-| Ubuntu 24.04 x86-64 via Rosetta | 3.12, 3.15 | All 2,051 tests passed per version. Isolated asyncio, uvloop, and durable PostgreSQL wheel checks passed. |
-| Windows x64 and arm64 | 3.12, 3.15 | Binary dependency resolution passed for the candidate wheel with the Winloop extra. The Windows runtime and unit tests still need native runners. |
+| Hosted target | Tests passed per Python version | Accelerated loop |
+| --- | ---: | --- |
+| Ubuntu 24.04 x64 | 2,056 unit and integration tests | uvloop |
+| Ubuntu 24.04 arm64 | 2,056 unit and integration tests | uvloop |
+| macOS 26 arm64 | 1,680 unit tests | uvloop |
+| Windows Server 2025 x64 | 1,680 unit tests | Winloop |
+| Windows 11 arm64 | 1,680 unit tests | Winloop |
 
-The Ubuntu runs used the digest-pinned Redis, PostgreSQL, MySQL, RabbitMQ, and Moto images from
-the integration stack. The x86-64 test process ran under Rosetta on an arm64 host in a separate
-service network. SQS integration coverage used the Moto emulator. [Integration services](../tests/infrastructure/docker-compose.yml)
+The Linux jobs used the digest-pinned Redis, PostgreSQL, MySQL, RabbitMQ, and Moto integration
+services. SQS coverage used Moto. Every Linux job also ran the installed PostgreSQL wheel with
+separate producer, worker, and result reader processes. The locked dependency audit found no
+known vulnerabilities or adverse project statuses across 135 dependencies. [Integration services](../tests/infrastructure/docker-compose.yml)
 
-On PostgreSQL 19.0, installed-wheel checks used separate producer, worker, and reader
-processes on Python 3.12 and 3.15. For the rolling-upgrade check, the wheel built from the
-`v2.0.3` tag populated legacy tables with ready and delayed jobs. With signed and unsigned
-traffic, the candidate consumed those jobs after migration reruns, durable jobs drained
-alongside legacy traffic, and legacy workers continued consuming after rollback. Retained
-durable outcomes remained readable. Ruff and Pyright passed, and the locked dependency audit
-reported no known vulnerabilities.
+Local macOS arm64 validation also passed 1,680 unit tests each on Python 3.13 and 3.14, the
+isolated asyncio and uvloop wheel checks on Python 3.12 through 3.15, and 115 PostgreSQL driver
+and durable job tests against PostgreSQL 19.0. The production and TestPyPI wheel and source
+distributions passed strict Twine checks. The production source distribution rebuilt the same
+wheel contents with the release workflow's pinned `uv`. Both installed variants reported version
+`2.1.0`. All five driver extras and the FastAPI, monitoring, SQLAlchemy, Django, and Tortoise
+extras passed isolated installation and import checks.
 
-Tortoise ORM timestamp tests required the IANA time-zone database in the minimal Ubuntu x86-64
-container. Install the operating system's time-zone data or use Python's `tzdata` package when
-the worker image lacks that database. [Python time-zone data sources](https://docs.python.org/3/library/zoneinfo.html#data-sources)
+The rolling-upgrade check populated legacy tables with ready and delayed jobs using the wheel
+built from the `v2.0.3` tag. With signed and unsigned traffic, v2.1.0 consumed those jobs after
+migration reruns and drained durable jobs alongside legacy traffic. Legacy workers consumed
+queue-only submissions from v2.1.0 after rollback, and the v2.1.0 result client could still read
+retained outcomes. Earlier candidate checks also verified that durable results and submission
+keys survived a wheel upgrade and that a restricted database role could inspect metadata while
+PostgreSQL denied it access to inputs, results, and deletion.
 
-The follow-up audit on 2026-12-14 reran 1,806 unit, PostgreSQL, and ORM tests on Python 3.12 and
-1,680 unit tests on Python 3.15. The rebuilt wheel passed separate-process PostgreSQL checks on
-both versions. It reused signed submission keys, read a retained result, and completed a queued
-job from the earlier durable wheel. A restricted role could inspect metadata while PostgreSQL
-denied it access to inputs, results, and deletion. The rebuilt production and TestPyPI
-distributions passed strict Twine checks, and the production source distribution rebuilt the
-same wheel contents using the release workflow's pinned `uv`.
-
-The Ubuntu results above cover the earlier candidate build. The hosted release matrix,
-including the native Windows x64 and arm64 runs, remains pending. [Release workflow](../.github/workflows/release-checks.yml)
+Tortoise ORM timestamp tests require the IANA time-zone database. Install the operating system's
+time-zone data or use Python's `tzdata` package when a minimal worker image lacks that database.
+[Python time-zone data sources](https://docs.python.org/3/library/zoneinfo.html#data-sources)
 
 ## Reproduce the existing crash window
 
