@@ -30,11 +30,13 @@ async def run_worker(args: argparse.Namespace, config) -> None:
     # Ensure global event emitters are configured (registers emitters)
     EventRegistry.init()
 
+    heartbeat = getattr(args, "heartbeat_interval", None)
     worker = Worker(
         queue_driver=driver,
         queues=queues,
         concurrency=concurrency,
         config=config,
+        **({"heartbeat_interval": heartbeat} if heartbeat is not None else {}),
     )
 
     try:

@@ -72,6 +72,7 @@ class DriverFactory:
                         "Install it with: pip install asynctasq[redis] or uv add asynctasq[redis]"
                     ) from e
 
+                namespace = config.redis.durable_namespace
                 return RedisDriver(
                     url=config.redis.url,
                     password=config.redis.password,
@@ -80,6 +81,7 @@ class DriverFactory:
                     keep_completed_tasks=config.repository.keep_completed_tasks,
                     warmup_connections=config.redis.warmup_connections,
                     delayed_task_interval=config.redis.delayed_task_interval,
+                    **({"durable_namespace": namespace} if namespace is not None else {}),
                 )
             case "sqs":
                 try:

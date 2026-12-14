@@ -5,11 +5,7 @@ from typing import TYPE_CHECKING
 import uuid
 
 from asynctasq.config import Config
-from asynctasq.drivers._postgres_jobs import (
-    PostgresJobStore,
-    PostgresJobSubmission,
-    postgres_job_store,
-)
+from asynctasq.drivers._jobs import JobSubmission, durable_job_store
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.monitoring import EventRegistry, EventType, TaskEvent
 from asynctasq.serializers import BaseSerializer
@@ -19,6 +15,7 @@ from asynctasq.tasks.services.serializer import TaskSerializer
 from .driver_factory import DriverFactory
 
 if TYPE_CHECKING:
+    from asynctasq.drivers._jobs import JobStore
     from asynctasq.tasks import BaseTask
 
 logger = logging.getLogger(__name__)
@@ -104,7 +101,7 @@ class Dispatcher:
             task: BaseTask instance to dispatch
             queue: Queue name (overrides task.config.get("queue") if set)
             delay: Delay in seconds (overrides task._delay_seconds if set)
-            idempotency_key: Optional submission key for durable PostgreSQL jobs
+            idempotency_key: Optional submission key for durable jobs
 
         Returns:
             Task ID (UUID string)
@@ -143,7 +140,7 @@ class Dispatcher:
         if self._owner_loop is None:
             self._attach(loop, id(self) if self._owns_driver or self._driver_cache else None)
         driver_type = driver.__class__.__name__
-        store = postgres_job_store(driver)
+        store = durable_job_store(driver)
         if store is not None:
             stored_id, inserted = await self._submit_durable(
                 store, submission_id, task, target_queue, delay_seconds, idempotency_key
@@ -154,7 +151,9 @@ class Dispatcher:
                 return str(stored_id)
         else:
             if idempotency_key is not None:
-                raise ValueError("Submission keys require a PostgreSQL durable table")
+                raise ValueError(
+                    "Submission keys require a durable table or Redis durable namespace"
+                )
             config = self._config or Config.get()
             await driver.enqueue(
                 target_queue,
@@ -188,7 +187,7 @@ class Dispatcher:
 
     async def _submit_durable(
         self,
-        store: PostgresJobStore,
+        store: "JobStore",
         task_id: uuid.UUID,
         task: "BaseTask",
         queue: str,
@@ -223,7 +222,7 @@ class Dispatcher:
             keyed=idempotency_key is not None,
         )
         return await store.submit(
-            PostgresJobSubmission(
+            JobSubmission(
                 task_id=task_id,
                 queue=queue,
                 task_name=task_name,

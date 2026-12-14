@@ -101,14 +101,20 @@ jobs:
 
       - name: Start integration services
         if: runner.os == 'Linux'
-        run: docker compose -f tests/infrastructure/docker-compose.yml up --wait --wait-timeout 150
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-server
+          sudo systemctl stop redis-server.service
+          docker compose -f tests/infrastructure/docker-compose.yml up --wait --wait-timeout 150
 
-      - name: Verify durable PostgreSQL results from the installed wheel
+      - name: Verify durable results from the installed wheel
         if: runner.os == 'Linux'
         run: |
           wheels=(dist/asynctasq-*.whl)
-          uv run --no-project --isolated --no-build --with "${wheels[0]}[postgres]" \
-            python -I tests/infrastructure/verify_postgres_wheel.py
+          for backend in postgres redis; do
+            uv run --no-project --isolated --no-build --with "${wheels[0]}[$backend]" \
+              python -I tests/infrastructure/verify_durable_wheel.py "$backend"
+          done
 
       - name: Run tests on the installed accelerator
         run: |

@@ -20,6 +20,10 @@ Redis claims jobs and tracks per-delivery visibility leases atomically with Lua.
 
 Queues use the `queue:<name>` key prefix. Reserve suffixes `:delayed`, `:leased`, `:leases`, `:processing`, `:completed`, `:dead`, `:stats:completed`, and `:stats:failed` for the driver's internal keys.
 
+Set `ASYNCTASQ_REDIS_DURABLE_NAMESPACE` to enable the opt-in v2.2 preview on a persistent
+standalone Redis primary. It uses a separate key space for transactional job state, renewable
+claims, retained results, and cancellation. [Redis durable preview](redis-durable-preview.md)
+
 ### Upgrading Redis queues
 
 Stop 1.x workers before v2 producers send delayed tasks or tasks with custom visibility timeouts. V2 reads the legacy Redis storage format for ready and delayed entries. Check that their task references and signing settings are compatible before consuming them. [v2.0.0 upgrade steps](https://github.com/adamrefaey/asynctasq/releases/tag/v2.0.0)
@@ -30,7 +34,8 @@ After the older workers stop, recover abandoned deliveries from legacy `queue:<n
 
 Use a supported PostgreSQL release and set `ASYNCTASQ_POSTGRES_DSN` to a `postgresql://` connection URL. Remote connections default to `verify-full` when the DSN and `PGSSLMODE` leave the TLS mode unset. Use `sslmode=verify-full` with `sslrootcert` for a private CA. [PostgreSQL support policy](https://www.postgresql.org/support/versioning/)
 
-Set `ASYNCTASQ_POSTGRES_DURABLE_TABLE` to enable transactional retries and retained job outcomes in a dedicated table. [Durable PostgreSQL setup](postgres-job-lifecycle.md#enable-durable-jobs) · [Runnable results example](examples/postgres-results.md)
+Set `ASYNCTASQ_POSTGRES_DURABLE_TABLE` to enable transactional retries, renewable claims,
+cancellation, and retained outcomes in a dedicated table. [Durable PostgreSQL setup](postgres-job-lifecycle.md#enable-durable-jobs) · [Runnable results example](examples/postgres-results.md)
 
 ## MySQL driver
 

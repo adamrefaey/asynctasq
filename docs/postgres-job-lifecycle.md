@@ -1,6 +1,6 @@
 # PostgreSQL durable job lifecycle
 
-This contract defines opt-in durable PostgreSQL mode for v2.1. An accepted job has one
+This contract defines opt-in durable PostgreSQL mode. An accepted job has one
 public task ID and at most one committed terminal outcome. A worker crash can still repeat user code
 or external effects. The queue-only PostgreSQL path uses the existing delivery and retry contract.
 [Existing retry behavior](error-handling-architecture.md) · [PostgreSQL driver](queue-drivers.md#postgresql-driver)
@@ -54,11 +54,13 @@ availability time, claim, and terminal outcome. A job can have at most one runna
 | `running` | The current claim has recorded the start of an execution attempt. |
 | `succeeded` | Final. The committed result can contain `None`. |
 | `failed` | Final. The record contains a sanitized failure code and summary. |
+| `cancelled` | Final. The job has no result and its delivery is settled. |
 
 Assign a fresh claim token on every acquisition, including after lease expiry. Scope mutations
 to the job ID and require the matching token, expected state, and a live deadline under the row
-lock. A deadline equal to the database clock is expired. Start with fixed leases sized for task
-execution and settlement. A task's execution timeout remains a separate deadline. Use
+lock. A deadline equal to the database clock is expired. Workers renew active claims with the
+same token from preparation through settlement, including while draining. A task's execution
+timeout and the worker heartbeat have independent deadlines. Use
 `clock_timestamp()` after acquiring the lock for time-sensitive checks. PostgreSQL's `now()`
 returns the transaction start time and can predate time spent waiting on the lock. Claim ready
 rows with `FOR UPDATE SKIP LOCKED` and release the transaction before task execution. Ready
@@ -75,9 +77,10 @@ orders active jobs by that time and lets a poll find ready work without walking 
 | Submit | New → queued | Persist the job, the delivery, and any submission key together. Start the attempt count at zero. Return the task ID after commit. |
 | Claim | Queued → queued with a claim | Select an eligible job with an available or expired claim. Set the token and deadline using the database clock. The attempt count stays at its current value. |
 | Start | Claimed queued → running | Validate the envelope and task reference before starting. Commit a one-time increment under the live claim, then invoke task code with that stored attempt number. |
+| Renew | Claimed queued or running → same state | Extend a live lease under the current token using the database clock. Preserve the attempt count and token. |
 | Retry | Running → queued | The current owner applies the retry policy and remaining budget. Set the next availability time and clear the claim on the same delivery. Retain the original inputs and counted attempt. |
-| Finish | Running → succeeded or failed | Store the result or failure on the job row and settle its delivery in the same commit. |
-| Recover | Expired running → claimed queued or failed | With budget remaining, replace the expired token and take a new claim. With budget exhausted, commit a failure for the lost final attempt and settle the delivery. Lease recovery preserves the count until the next start commits. |
+| Finish | Running → succeeded, failed, or cancelled | Commit the outcome and settle the delivery together. A committed cancellation request takes precedence over a retry or result. |
+| Recover | Expired running → claimed queued, failed, or cancelled | Settle pending cancellation first. With budget remaining, replace the expired token. With budget exhausted, record a lost final attempt. Recovery preserves the count until the next start commits. |
 
 Reject a permanently invalid envelope before start and settle it as failed using the job's stored
 identity. A transient error before start can defer the delivery with backoff without spending an
@@ -100,10 +103,42 @@ original worker can continue only if it can confirm its live claim and knows it 
 task code. A restarted process acquires its own claim. An established worker backs off polling
 when PostgreSQL temporarily rejects connections.
 
+Workers usually renew after one third of the visibility interval. After an ambiguous renewal,
+the worker keeps its last confirmed deadline and may confirm the same token before that deadline.
+After losing ownership, the worker stops settling the claim and asks native asyncio work to stop.
+Thread and shared-process work may continue until it returns. Size the visibility interval for
+expected pauses and database latency.
+
 Treat a deterministic result encoding or size failure as terminal because the task may already
 have produced effects. Run any best-effort failure hook after the winning terminal transaction
 commits. The hook and task code can make external calls outside the transaction. Use an
 application-level idempotency key for effects that must be safe to repeat.
+
+## Cancel a job
+
+Call `await handle.cancel()`, `await client.cancel(task_id)`, or
+`python -m asynctasq tasks cancel TASK_ID`. Authorize cancellation in the application that owns
+the durable table. The request and a racing retry or completion serialize on the job row.
+
+| Outcome | Meaning |
+| --- | --- |
+| `cancelled` | A queued or delayed job was settled immediately, an expired claim was cancelled, or the job was already cancelled. A scheduled retry uses the same queued state. |
+| `requested` | The live owner is running a native asyncio task. The worker checks for the request while the task runs and asks the coroutine to stop. |
+| `unsupported` | A live thread, shared-process task, or custom executor handles the current attempt. |
+| `already_finished` | The job already committed success or failure. |
+
+`TaskStatus.CANCELLED` is terminal. `TaskHandle.result()` raises `TaskCancelledError` for that
+outcome. A missing ID raises `TaskNotFoundError`. Cancellation is cooperative and effects that
+already ran can persist. A coroutine that catches cancellation and returns still settles as
+cancelled when its request won the row lock.
+
+## Worker health
+
+Durable workers write a separate health record per worker session. It includes their queue
+coverage, active count, and draining state. Records expire after three heartbeat intervals.
+Readers ignore expired records, and heartbeats remove them in bounded batches. A graceful
+worker removes its record after settling active deliveries. A failed heartbeat leaves task
+ownership and settlement independent. [Monitoring](monitoring.md#durable-postgresql-worker-health)
 
 ## Submission keys and retention
 
@@ -123,21 +158,31 @@ returns `None`.
 
 ## Rollout and recovery
 
-1. Apply the additive, versioned schema migration through the same definition used by CLI and
-   programmatic setup. Place durable jobs in a dedicated queue table. A durable worker verifies
-   the expected schema and table before polling. An existing version 1 durable table upgrades
-   in place and keeps its jobs and results. Apply that index migration during a pause in durable
-   writes on busy installations.
-2. Start compatible workers on that table before enabling durable submissions. Keep v2.0.3
-   producers and workers on their queue-only tables with their existing signing configuration.
-   Run the candidate in queue-only mode to consume work already in those tables.
+1. Pause durable intake and let older durable workers finish their active attempts before
+   applying the versioned migration. Earlier durable tables upgrade in place and retain queued
+   jobs, outcomes, and submission keys. Use `migrate --dry-run` to preview the job and worker
+   tables and the replacement retention indexes. A durable worker verifies the version before
+   polling.
+2. Start v2.2-compatible workers and readers before resuming durable intake. Give the worker role
+   `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the worker health table. Grant observer roles
+   `SELECT` there and include `cancel_requested` when granting column-level job inspection.
+   Queue-only deployments can keep using their separate tables with the existing signing settings.
 3. To roll back, stop durable intake and leave compatible workers available to drain outstanding
-   durable jobs. Keep retained outcomes readable through their expiry. Queue-only traffic can run
-   throughout the drain.
+   durable jobs. Keep v2.2 readers available for retained results. Route rollback traffic to the
+   separate queue-only tables as needed.
 
 The [durable integration tests](../tests/integration/drivers/test_postgres_durable_jobs_integration.py)
 exercise competing claims, worker exits before and after start, lost commit responses,
-version 1 upgrades, and bounded retention.
+schema upgrades, and bounded retention. The [ownership and cancellation suite](../tests/integration/drivers/test_durable_job_controls.py)
+exercises renewal, cancellation races, and worker expiry against real services.
+
+## v2.2 candidate upgrade verification
+
+The installed 2.2.0 candidate migrated a populated database created by the released 2.1.0 wheel.
+The migration reran successfully. A fresh reader returned the retained signed result, repeating
+submissions with the same keys returned their original IDs, and a new worker executed the pending job.
+The operator CLI cancelled an outstanding delayed job. Separate producer, worker, and reader
+processes verified both ordinary settlement and cancellation. [Installed-wheel checks](../tests/infrastructure/README.md)
 
 ## v2.1 candidate compatibility
 

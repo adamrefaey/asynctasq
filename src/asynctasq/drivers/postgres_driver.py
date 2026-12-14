@@ -481,6 +481,8 @@ class PostgresDriver(BaseDriver):
 
     async def get_queue_stats(self, queue: str) -> dict[str, Any]:
         """Return basic stats for a single queue."""
+        if self._job_store is not None:
+            return await self._job_store.queue_stats(queue)
         pool = await self._queue_only_pool()
 
         row = await pool.fetchrow(
@@ -676,5 +678,5 @@ class PostgresDriver(BaseDriver):
             return bool(row2)
 
     async def get_worker_stats(self) -> list[dict[str, Any]]:
-        """Return worker stats. Not implemented in Postgres driver; return empty list."""
-        return []
+        """Return a bounded page of live workers for the configured durable table."""
+        return await self._job_store.health.list() if self._job_store is not None else []

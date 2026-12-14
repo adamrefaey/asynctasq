@@ -110,17 +110,17 @@ class _CrashingStore(PostgresJobStore):
         super().__init__(driver, table)
         self.crash_at = crash_at
 
-    async def start(self, claim: PostgresJobClaim) -> int | None:
+    async def start(self, claim: PostgresJobClaim, *, cancellable: bool = False) -> int | None:
         if self.crash_at == "before_start":
             os._exit(_WORKER_CRASH)
-        attempt = await super().start(claim)
+        attempt = await super().start(claim, cancellable=cancellable)
         if attempt is not None and self.crash_at == "after_start":
             os._exit(_WORKER_CRASH)
         return attempt
 
     async def reschedule(
         self, claim: PostgresJobClaim, delay: int, *, before_start: bool = False
-    ) -> bool:
+    ) -> str | None:
         settled = await super().reschedule(claim, delay, before_start=before_start)
         if settled and not before_start and self.crash_at == "after_retry":
             os._exit(_WORKER_CRASH)
@@ -133,7 +133,7 @@ class _CrashingStore(PostgresJobStore):
         result: bytes | None = None,
         failure: JobFailure | None = None,
         before_start: bool = False,
-    ) -> bool:
+    ) -> str | None:
         if self.crash_at == "before_finish":
             os._exit(_WORKER_CRASH)
         settled = await super().finish(
@@ -228,6 +228,9 @@ async def database() -> AsyncIterator[_Database]:
     finally:
         await driver.disconnect()
         await db.execute(f"DROP TABLE IF EXISTS {table}")
+        store = postgres_job_store(driver)
+        assert store is not None
+        await db.execute(f"DROP TABLE IF EXISTS {store.schema.worker_table}")
         await db.close()
 
 
@@ -266,25 +269,45 @@ async def test_migration_rejects_an_existing_unversioned_table(database: _Databa
     )
 
 
-async def test_v1_durable_schema_upgrades_with_existing_results_and_keys(
-    durable: _Database,
+@pytest.mark.parametrize("version", [1, 2])
+async def test_durable_schema_upgrades_existing_results_and_keys(
+    durable: _Database, version: int
 ) -> None:
     dispatcher = Dispatcher(durable.driver, config=durable.config)
     task_id = await dispatcher.dispatch(_task(), idempotency_key="before-index-upgrade")
     await durable.run_worker()
     await durable.driver.disconnect()
-    await durable.db.execute(f"COMMENT ON TABLE {durable.table} IS 'asynctasq durable jobs v1'")
-    # Reproduce v1's indexes while preserving its rows.
+    await durable.db.execute(
+        f"ALTER TABLE {durable.table} DROP COLUMN cancellable, DROP COLUMN cancel_requested"
+    )
+    await durable.db.execute(f"DROP TABLE {durable.store.schema.worker_table}")
+    await durable.db.execute(
+        f"COMMENT ON TABLE {durable.table} IS 'asynctasq durable jobs v{version}'"
+    )
+    # Reproduce the old indexes while preserving the rows.
     indexes = await durable.db.fetch(
         "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1", durable.table
     )
     for index in indexes:
-        if "GREATEST" in index["indexdef"] or "finished_at" in index["indexdef"]:
+        if "finished_at" in index["indexdef"] or (version == 1 and "GREATEST" in index["indexdef"]):
             await durable.db.execute(f'DROP INDEX "{index["indexname"]}"')
+    if version == 1:
+        await durable.db.execute(
+            f"""
+            CREATE INDEX ON {durable.table} (queue_name, available_at, created_at, task_id)
+            WHERE status IN ('queued', 'running')
+            """
+        )
     await durable.db.execute(
         f"""
-        CREATE INDEX ON {durable.table} (queue_name, available_at, created_at, task_id)
-        WHERE status IN ('queued', 'running')
+        CREATE INDEX ON {durable.table} (finished_at, task_id)
+        WHERE status IN ('succeeded', 'failed')
+        """
+    )
+    await durable.db.execute(
+        f"""
+        CREATE INDEX "custom_{durable.table[:40]}" ON {durable.table} (finished_at, task_id)
+        WHERE status IN ('succeeded', 'failed')
         """
     )
 
@@ -296,10 +319,20 @@ async def test_v1_durable_schema_upgrades_with_existing_results_and_keys(
     async with PostgresResultClient(durable.config) as reader:
         assert await reader.handle(task_id).result(timeout=2) == 1
     definitions = await durable.db.fetch(
-        "SELECT indexdef FROM pg_indexes WHERE tablename = $1", durable.table
+        "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1", durable.table
     )
-    assert any("GREATEST" in index["indexdef"] for index in definitions)
-    assert any("finished_at" in index["indexdef"] for index in definitions)
+    index_defs = [
+        index["indexdef"] for index in definitions if not index["indexname"].startswith("custom_")
+    ]
+    assert len([definition for definition in index_defs if "GREATEST" in definition]) == 1
+    assert (
+        len([definition for definition in index_defs if "finished_at IS NOT NULL" in definition])
+        == 2
+    )
+    assert not any("available_at, created_at" in definition for definition in index_defs)
+    assert [
+        index["indexname"] for index in definitions if index["indexname"].startswith("custom_")
+    ] == [f"custom_{durable.table[:40]}"]
 
 
 async def test_durable_migration_and_reads_use_the_current_schema(durable: _Database) -> None:
@@ -322,6 +355,9 @@ async def test_durable_migration_and_reads_use_the_current_schema(durable: _Data
     finally:
         await scoped.disconnect()
         await durable.db.execute(f"DROP TABLE IF EXISTS {schema}.{durable.table}")
+        await durable.db.execute(
+            f"DROP TABLE IF EXISTS {schema}.{durable.store.schema.worker_table}"
+        )
         await durable.db.execute(f"DROP SCHEMA {schema}")
 
 

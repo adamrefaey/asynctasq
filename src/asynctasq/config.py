@@ -38,6 +38,7 @@ class RedisConfig(BaseSettings):
     max_connections: int = 100
     warmup_connections: int = 0  # Pre-establish connections to avoid cold-start latency
     delayed_task_interval: float = 1.0  # Interval in seconds for background delayed task processing
+    durable_namespace: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_-]{1,64}$")
 
     @field_validator("db")
     @classmethod

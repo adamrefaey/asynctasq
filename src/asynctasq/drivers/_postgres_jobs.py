@@ -3,208 +3,47 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
-from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from ._sql import validate_table_name
+from ._jobs import (
+    MAX_RESULT_BYTES as MAX_RESULT_BYTES,
+)
+from ._jobs import (
+    JobClaim as PostgresJobClaim,
+)
+from ._jobs import (
+    JobFailure as JobFailure,
+)
+from ._jobs import (
+    JobLease,
+    TaskCancellation,
+)
+from ._jobs import (
+    JobSubmission as PostgresJobSubmission,
+)
+from ._jobs import (
+    RecoveredJob as ExpiredPostgresJob,
+)
+from ._postgres_job_schema import (
+    READY_AT,
+)
+from ._postgres_job_schema import (
+    PostgresJobSchema as PostgresJobSchema,
+)
+from ._postgres_job_schema import (
+    PostgresJobSchemaError as PostgresJobSchemaError,
+)
+from ._postgres_worker_health import PostgresWorkerHealth
 
 if TYPE_CHECKING:
-    from asyncpg import Connection, Pool, Record
-    from asyncpg.pool import PoolConnectionProxy
+    from asyncpg import Pool, Record
 
     from .base_driver import BaseDriver
     from .postgres_driver import PostgresDriver
-    from .retry_utils import RetryStrategy
 
-_PREVIOUS_SCHEMA_VERSION = "asynctasq durable jobs v1"
-_SCHEMA_VERSION = "asynctasq durable jobs v2"
-_READY_AT = "GREATEST(available_at, locked_until)"
 _WORKER_IO_TIMEOUT = 5
-MAX_RESULT_BYTES = 64 * 1024
-
-
-class JobFailure(StrEnum):
-    INVALID_PAYLOAD = "invalid_payload"
-    EXECUTION_ERROR = "execution_error"
-    EXECUTION_TIMEOUT = "execution_timeout"
-    RESULT_ENCODING = "result_encoding"
-    LEASE_EXPIRED = "lease_expired"
-
-    @property
-    def summary(self) -> str:
-        return _FAILURE_SUMMARIES[self]
-
-
-_FAILURE_SUMMARIES = {
-    JobFailure.INVALID_PAYLOAD: "The task message was rejected",
-    JobFailure.EXECUTION_ERROR: "Task execution failed",
-    JobFailure.EXECUTION_TIMEOUT: "The task exceeded its execution timeout",
-    JobFailure.RESULT_ENCODING: "The task result could not be stored",
-    JobFailure.LEASE_EXPIRED: "The final execution attempt lost its delivery lease",
-}
-
-
-@dataclass(frozen=True, slots=True)
-class PostgresJobSubmission:
-    task_id: UUID
-    queue: str
-    task_name: str
-    payload: bytes
-    delay: int
-    visibility_timeout: int
-    max_attempts: int
-    retry_delay: int
-    retry_strategy: RetryStrategy
-    idempotency_key: str | None = None
-    fingerprint: bytes | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class PostgresJobClaim:
-    task_id: UUID
-    token: UUID
-    queue: str
-    payload: bytes
-    max_attempts: int
-    retry_delay: int
-    retry_strategy: RetryStrategy
-
-
-@dataclass(frozen=True, slots=True)
-class ExpiredPostgresJob:
-    task_id: UUID
-    task_name: str
-    attempts: int
-
-
-class PostgresJobSchemaError(RuntimeError):
-    """The configured durable table is unavailable or incompatible."""
-
-
-class PostgresJobSchema:
-    def __init__(self, table: str, queue_table: str, dead_letter_table: str) -> None:
-        self.table = validate_table_name(table).lower()
-        if self.table in (queue_table.lower(), dead_letter_table.lower()):
-            raise PostgresJobSchemaError(
-                "The PostgreSQL durable table must be separate from queue-only tables"
-            )
-        self.relation = f'"{self.table}"'
-
-    @staticmethod
-    def _statements(relation: str, version: str | None) -> list[tuple[str, str]]:
-        if version == _SCHEMA_VERSION:
-            return []
-        statements = []
-        if version is None:
-            statements.append(
-                (
-                    f"Create durable job table {relation}",
-                    f"""
-                CREATE TABLE {relation} (
-                    task_id UUID PRIMARY KEY,
-                    queue_name TEXT NOT NULL,
-                    task_name TEXT NOT NULL,
-                    payload BYTEA NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'queued'
-                        CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
-                    available_at TIMESTAMPTZ NOT NULL,
-                    created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-                    claim_token UUID,
-                    locked_until TIMESTAMPTZ,
-                    last_transition_id UUID,
-                    current_attempt INTEGER NOT NULL DEFAULT 0 CHECK (current_attempt >= 0),
-                    max_attempts INTEGER NOT NULL CHECK (max_attempts > 0),
-                    visibility_timeout_seconds INTEGER NOT NULL CHECK (visibility_timeout_seconds > 0),
-                    retry_delay_seconds INTEGER NOT NULL CHECK (retry_delay_seconds >= 0),
-                    retry_strategy TEXT NOT NULL CHECK (retry_strategy IN ('fixed', 'exponential')),
-                    result BYTEA,
-                    error_code TEXT,
-                    error_message TEXT,
-                    finished_at TIMESTAMPTZ,
-                    idempotency_key TEXT,
-                    fingerprint BYTEA,
-                    UNIQUE (queue_name, task_name, idempotency_key),
-                    CHECK ((claim_token IS NULL) = (locked_until IS NULL)),
-                    CHECK ((finished_at IS NOT NULL) = (status IN ('succeeded', 'failed'))),
-                    CHECK ((result IS NOT NULL) = (status = 'succeeded')),
-                    CHECK ((error_code IS NOT NULL) = (status = 'failed')),
-                    CHECK ((idempotency_key IS NULL) = (fingerprint IS NULL)),
-                    CHECK (current_attempt <= max_attempts)
-                )
-                """,
-                )
-            )
-        statements.extend(
-            [
-                (
-                    f"Index claimable jobs in {relation}",
-                    f"""
-                CREATE INDEX ON {relation} (queue_name, ({_READY_AT}), created_at, task_id)
-                WHERE status IN ('queued', 'running')
-                """,
-                ),
-                (
-                    f"Index finished jobs in {relation}",
-                    f"""
-                CREATE INDEX ON {relation} (finished_at, task_id)
-                WHERE status IN ('succeeded', 'failed')
-                """,
-                ),
-                (
-                    f"Record schema version for {relation}",
-                    f"COMMENT ON TABLE {relation} IS '{_SCHEMA_VERSION}'",
-                ),
-            ]
-        )
-        return statements
-
-    async def _qualified_relation(self, conn: Connection | PoolConnectionProxy) -> str:
-        schema = await conn.fetchval("SELECT pg_catalog.quote_ident(pg_catalog.current_schema())")
-        if schema is None:
-            raise PostgresJobSchemaError("Select a PostgreSQL schema for durable jobs")
-        return f"{schema}.{self.relation}"
-
-    @staticmethod
-    async def _version(conn: Connection | PoolConnectionProxy, relation: str) -> str | None:
-        row = await conn.fetchrow(
-            """
-            SELECT c.relkind, pg_catalog.obj_description(c.oid, 'pg_class') AS version
-            FROM pg_catalog.pg_class AS c
-            WHERE c.oid = pg_catalog.to_regclass($1)
-            """,
-            relation,
-        )
-        if row is None:
-            return None
-        if row["relkind"] != b"r" or row["version"] not in (
-            _PREVIOUS_SCHEMA_VERSION,
-            _SCHEMA_VERSION,
-        ):
-            raise PostgresJobSchemaError(
-                f"PostgreSQL table {relation} has an incompatible durable job schema"
-            )
-        return row["version"]
-
-    async def current_relation(self, conn: Connection | PoolConnectionProxy) -> str | None:
-        relation = await self._qualified_relation(conn)
-        return relation if await self._version(conn, relation) == _SCHEMA_VERSION else None
-
-    async def plan(self, conn: Connection) -> list[tuple[str, str]]:
-        relation = await self._qualified_relation(conn)
-        return self._statements(relation, await self._version(conn, relation))
-
-    async def migrate(self, conn: Connection | PoolConnectionProxy) -> None:
-        async with conn.transaction(isolation="read_committed"):
-            relation = await self._qualified_relation(conn)
-            await conn.execute(
-                "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))",
-                relation,
-            )
-            await conn.execute("SET LOCAL search_path TO pg_catalog, pg_temp")
-            for _, statement in self._statements(relation, await self._version(conn, relation)):
-                await conn.execute(statement)
+_QUEUE_SAMPLE = 1001
 
 
 class PostgresJobStore:
@@ -222,6 +61,7 @@ class PostgresJobStore:
         )
 
         self.schema = PostgresJobSchema(table, driver.queue_table, driver.dead_letter_table)
+        self.health = PostgresWorkerHealth(self)
         self._driver = driver
         self._schema_lock = asyncio.Lock()
         self._prepared: tuple[Pool, str] | None = None
@@ -271,7 +111,7 @@ class PostgresJobStore:
         return await pool.fetchrow(
             f"""
             SELECT task_id, task_name, queue_name, status, current_attempt, max_attempts,
-                   created_at, available_at, finished_at, error_code, error_message
+                   created_at, available_at, finished_at, error_code, error_message, cancel_requested
             FROM {table} WHERE task_id = $1
             """,
             task_id,
@@ -288,6 +128,69 @@ class PostgresJobStore:
             task_id,
             MAX_RESULT_BYTES,
         )
+
+    async def queue_stats(self, queue: str) -> dict[str, Any]:
+        async with asyncio.timeout(_WORKER_IO_TIMEOUT):
+            pool, table = await self.ready()
+            row = await pool.fetchrow(
+                f"""
+                WITH active AS MATERIALIZED (
+                    SELECT available_at, locked_until FROM {table}
+                    WHERE queue_name = $1 AND status IN ('queued', 'running')
+                    ORDER BY {READY_AT}, created_at, task_id LIMIT $2
+                ), finished AS MATERIALIZED (
+                    SELECT status FROM {table} WHERE queue_name = $1 AND finished_at IS NOT NULL
+                    ORDER BY finished_at DESC, task_id DESC LIMIT $2
+                )
+                SELECT
+                    (SELECT count(*) FROM active WHERE available_at <= statement_timestamp()
+                        AND (locked_until IS NULL OR locked_until <= statement_timestamp())) AS depth,
+                    (SELECT count(*) FROM active WHERE locked_until > statement_timestamp()) AS processing,
+                    count(*) FILTER (WHERE status = 'succeeded') AS completed_total,
+                    count(*) FILTER (WHERE status = 'failed') AS failed_total,
+                    count(*) FILTER (WHERE status = 'cancelled') AS cancelled_total,
+                    (count(*) >= $2 OR (SELECT count(*) >= $2 FROM active)) AS truncated
+                FROM finished
+                """,
+                queue,
+                _QUEUE_SAMPLE,
+            )
+        assert row is not None
+        return {"name": queue, "count_scope": "durable_retained", **dict(row)}
+
+    async def cancel(self, task_id: UUID) -> TaskCancellation | None:
+        pool, table = await self.ready()
+        async with asyncio.timeout(_WORKER_IO_TIMEOUT):
+            outcome = await pool.fetchval(
+                f"""
+                WITH locked AS MATERIALIZED (
+                    SELECT task_id, status, locked_until, cancellable FROM {table}
+                    WHERE task_id = $1 FOR UPDATE
+                ), decision AS MATERIALIZED (
+                    SELECT task_id, CASE
+                        WHEN status IN ('queued', 'cancelled') THEN 'cancelled'
+                        WHEN status <> 'running' THEN 'already_finished'
+                        WHEN locked_until <= clock_timestamp() THEN 'cancelled'
+                        WHEN cancellable THEN 'requested'
+                        ELSE 'unsupported'
+                    END AS outcome
+                    FROM locked
+                ), changed AS (
+                    UPDATE {table} AS job
+                    SET status = CASE WHEN d.outcome = 'cancelled' THEN 'cancelled' ELSE job.status END,
+                        claim_token = CASE WHEN d.outcome = 'requested' THEN job.claim_token END,
+                        locked_until = CASE WHEN d.outcome = 'requested' THEN job.locked_until END,
+                        finished_at = CASE WHEN d.outcome = 'cancelled' THEN clock_timestamp() END,
+                        cancellable = d.outcome = 'requested', cancel_requested = d.outcome = 'requested'
+                    FROM decision AS d WHERE job.task_id = d.task_id
+                       AND ((d.outcome = 'cancelled' AND job.status <> 'cancelled')
+                         OR (d.outcome = 'requested' AND NOT job.cancel_requested))
+                )
+                SELECT outcome FROM decision
+                """,
+                task_id,
+            )
+        return TaskCancellation(outcome) if outcome is not None else None
 
     async def submit(self, job: PostgresJobSubmission) -> tuple[UUID, bool]:
         pool, table = await self.ready()
@@ -355,13 +258,12 @@ class PostgresJobStore:
                 f"""
                 WITH expired AS MATERIALIZED (
                     SELECT task_id FROM {table}
-                    WHERE status IN ('succeeded', 'failed')
-                      AND finished_at <= statement_timestamp() - $1 * INTERVAL '1 second'
+                    WHERE finished_at <= statement_timestamp() - $1 * INTERVAL '1 second'
                     ORDER BY finished_at, task_id
                     LIMIT $2
                 ), deleted AS (
                     DELETE FROM {table} AS job USING expired
-                    WHERE job.task_id = expired.task_id AND job.status IN ('succeeded', 'failed')
+                    WHERE job.task_id = expired.task_id
                       AND job.finished_at <= statement_timestamp() - $1 * INTERVAL '1 second'
                     RETURNING 1
                 )
@@ -374,32 +276,40 @@ class PostgresJobStore:
     async def claim(self, queue: str) -> PostgresJobClaim | ExpiredPostgresJob | None:
         token = uuid4()
         failure = JobFailure.LEASE_EXPIRED
+        sent = asyncio.get_running_loop().time()
         try:
             async with asyncio.timeout(_WORKER_IO_TIMEOUT):
                 pool, table = await self.ready()
                 row = await pool.fetchrow(
                     f"""
                 WITH candidate AS (
-                    SELECT task_id, current_attempt >= max_attempts AS exhausted
+                    SELECT task_id, current_attempt >= max_attempts AS exhausted, cancel_requested
                     FROM {table}
                     WHERE queue_name = $1 AND status IN ('queued', 'running')
-                      AND {_READY_AT} <= statement_timestamp()
-                    ORDER BY {_READY_AT}, created_at, task_id
+                      AND {READY_AT} <= statement_timestamp()
+                    ORDER BY {READY_AT}, created_at, task_id
                     LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 UPDATE {table} AS job
-                SET status = CASE WHEN candidate.exhausted THEN 'failed' ELSE 'queued' END,
-                    claim_token = CASE WHEN candidate.exhausted THEN NULL ELSE $2::uuid END,
-                    locked_until = CASE WHEN candidate.exhausted THEN NULL
-                        ELSE clock_timestamp() + visibility_timeout_seconds * INTERVAL '1 second' END,
-                    finished_at = CASE WHEN candidate.exhausted THEN clock_timestamp() END,
-                    error_code = CASE WHEN candidate.exhausted THEN $3::text END,
-                    error_message = CASE WHEN candidate.exhausted THEN $4::text END
+                SET status = CASE WHEN candidate.cancel_requested THEN 'cancelled'
+                                  WHEN candidate.exhausted THEN 'failed' ELSE 'queued' END,
+                    claim_token = CASE WHEN NOT (candidate.exhausted OR candidate.cancel_requested)
+                        THEN $2::uuid END,
+                    locked_until = CASE WHEN NOT (candidate.exhausted OR candidate.cancel_requested)
+                        THEN clock_timestamp() + visibility_timeout_seconds * INTERVAL '1 second' END,
+                    finished_at = CASE WHEN candidate.exhausted OR candidate.cancel_requested
+                        THEN clock_timestamp() END,
+                    error_code = CASE WHEN candidate.exhausted AND NOT candidate.cancel_requested
+                        THEN $3::text END,
+                    error_message = CASE WHEN candidate.exhausted AND NOT candidate.cancel_requested
+                        THEN $4::text END,
+                    cancellable = FALSE, cancel_requested = FALSE
                 FROM candidate WHERE job.task_id = candidate.task_id
                 RETURNING job.task_id, job.task_name, job.current_attempt,
-                          CASE WHEN NOT candidate.exhausted THEN job.payload END AS payload,
+                          CASE WHEN job.status = 'queued' THEN job.payload END AS payload,
                           job.max_attempts, job.retry_delay_seconds, job.retry_strategy,
-                          candidate.exhausted
+                          job.status, job.visibility_timeout_seconds,
+                          EXTRACT(EPOCH FROM job.locked_until - clock_timestamp())::float8 AS remaining
                 """,
                     queue,
                     token,
@@ -411,8 +321,13 @@ class PostgresJobStore:
 
         if row is None:
             return None
-        if row["exhausted"]:
-            return ExpiredPostgresJob(row["task_id"], row["task_name"], row["current_attempt"])
+        if row["status"] != "queued":
+            return ExpiredPostgresJob(
+                row["task_id"],
+                row["task_name"],
+                row["current_attempt"],
+                failure if row["status"] == "failed" else None,
+            )
         return PostgresJobClaim(
             row["task_id"],
             token,
@@ -421,7 +336,40 @@ class PostgresJobStore:
             row["max_attempts"],
             row["retry_delay_seconds"],
             row["retry_strategy"],
+            row["visibility_timeout_seconds"],
+            sent + row["remaining"],
         )
+
+    async def lease(self, claim: PostgresJobClaim, *, renew: bool = False) -> JobLease | None:
+        sent = asyncio.get_running_loop().time()
+        try:
+            async with asyncio.timeout(_WORKER_IO_TIMEOUT):
+                pool, table = await self.ready()
+                current = "task_id = $1 AND claim_token = $2 AND status IN ('queued', 'running')"
+                projection = (
+                    "EXTRACT(EPOCH FROM job.locked_until - clock_timestamp())::float8 AS remaining, "
+                    "job.cancel_requested"
+                )
+                query = (
+                    f"""
+                    WITH owned AS MATERIALIZED (
+                        SELECT task_id, locked_until FROM {table} WHERE {current} FOR UPDATE
+                    )
+                    UPDATE {table} AS job SET locked_until = GREATEST(owned.locked_until,
+                        clock_timestamp() + job.visibility_timeout_seconds * INTERVAL '1 second')
+                    FROM owned WHERE job.task_id = owned.task_id AND owned.locked_until > clock_timestamp()
+                    RETURNING {projection}
+                    """
+                    if renew
+                    else f"SELECT {projection} FROM {table} AS job "
+                    f"WHERE {current} AND locked_until > clock_timestamp()"
+                )
+                row = await pool.fetchrow(query, claim.task_id, claim.token)
+        except self._transient_errors as error:
+            raise ConnectionError("PostgreSQL job ownership could not be confirmed") from error
+        if row is None:
+            return None
+        return JobLease(sent + row["remaining"], row["cancel_requested"])
 
     async def _write(
         self,
@@ -430,7 +378,8 @@ class PostgresJobStore:
         changes: str,
         *values: Any,
         confirm_running: bool = False,
-    ) -> int | None:
+        returning: str = "current_attempt",
+    ) -> Any:
         pool, table = await self.ready()
         transition_id = uuid4()
         # Materialize the locked row before checking its deadline against the database clock.
@@ -443,7 +392,7 @@ class PostgresJobStore:
             UPDATE {table} AS job SET last_transition_id = $4, {changes}
             FROM owned
             WHERE job.task_id = owned.task_id AND owned.locked_until > clock_timestamp()
-            RETURNING job.current_attempt
+            RETURNING job.{returning}
         """
         for attempt in range(2):
             try:
@@ -464,7 +413,7 @@ class PostgresJobStore:
                 confirmation += " AND status = 'running' AND locked_until > clock_timestamp()"
             async with asyncio.timeout(_WORKER_IO_TIMEOUT):
                 committed = await pool.fetchval(
-                    f"SELECT current_attempt FROM {table} WHERE {confirmation}",
+                    f"SELECT {returning} FROM {table} WHERE {confirmation}",
                     claim.task_id,
                     transition_id,
                 )
@@ -474,28 +423,30 @@ class PostgresJobStore:
                 raise write_error
         return None
 
-    async def start(self, claim: PostgresJobClaim) -> int | None:
+    async def start(self, claim: PostgresJobClaim, *, cancellable: bool = False) -> int | None:
         return await self._write(
             claim,
             "queued",
-            "status = 'running', current_attempt = current_attempt + 1",
+            "status = 'running', current_attempt = current_attempt + 1, cancellable = $5",
+            cancellable,
             confirm_running=True,
         )
 
     async def reschedule(
         self, claim: PostgresJobClaim, delay: int, *, before_start: bool = False
-    ) -> bool:
-        return (
-            await self._write(
-                claim,
-                "queued" if before_start else "running",
-                """
-                status = 'queued', claim_token = NULL, locked_until = NULL,
-                available_at = clock_timestamp() + $5 * INTERVAL '1 second'
-                """,
-                delay,
-            )
-            is not None
+    ) -> str | None:
+        return await self._write(
+            claim,
+            "queued" if before_start else "running",
+            """
+            status = CASE WHEN job.cancel_requested THEN 'cancelled' ELSE 'queued' END,
+            finished_at = CASE WHEN job.cancel_requested THEN clock_timestamp() END,
+            claim_token = NULL, locked_until = NULL, cancellable = FALSE, cancel_requested = FALSE,
+            available_at = CASE WHEN job.cancel_requested THEN job.available_at
+                ELSE clock_timestamp() + $5 * INTERVAL '1 second' END
+            """,
+            delay,
+            returning="status",
         )
 
     async def finish(
@@ -505,22 +456,23 @@ class PostgresJobStore:
         result: bytes | None = None,
         failure: JobFailure | None = None,
         before_start: bool = False,
-    ) -> bool:
-        return (
-            await self._write(
-                claim,
-                "queued" if before_start else "running",
-                """
-                status = $5, result = $6, error_code = $7, error_message = $8,
-                claim_token = NULL, locked_until = NULL,
-                finished_at = clock_timestamp()
-                """,
-                "failed" if failure is not None else "succeeded",
-                result,
-                failure.value if failure is not None else None,
-                failure.summary if failure is not None else None,
-            )
-            is not None
+    ) -> str | None:
+        return await self._write(
+            claim,
+            "queued" if before_start else "running",
+            """
+            status = CASE WHEN job.cancel_requested THEN 'cancelled' ELSE $5::text END,
+            result = CASE WHEN NOT job.cancel_requested THEN $6::bytea END,
+            error_code = CASE WHEN NOT job.cancel_requested THEN $7::text END,
+            error_message = CASE WHEN NOT job.cancel_requested THEN $8::text END,
+            claim_token = NULL, locked_until = NULL, cancellable = FALSE, cancel_requested = FALSE,
+            finished_at = clock_timestamp()
+            """,
+            "failed" if failure is not None else "succeeded",
+            result,
+            failure.value if failure is not None else None,
+            failure.summary if failure is not None else None,
+            returning="status",
         )
 
 

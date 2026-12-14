@@ -1,4 +1,4 @@
-"""Submit a report or read its result from a fresh PostgreSQL client."""
+"""Submit a report or read its result from a fresh durable client."""
 
 import argparse
 import asyncio
@@ -9,6 +9,8 @@ from report_tasks import build_report
 
 from asynctasq import (
     PostgresResultClient,
+    RedisResultClient,
+    TaskCancelledError,
     TaskFailedError,
     TaskNotFoundError,
     TaskResultTimeoutError,
@@ -16,7 +18,8 @@ from asynctasq import (
 
 
 async def run(args: argparse.Namespace) -> None:
-    async with PostgresResultClient() as client:
+    client_type = RedisResultClient if args.driver == "redis" else PostgresResultClient
+    async with client_type() as client:
         if args.command == "submit":
             handle = await client.submit(build_report(args.values), idempotency_key=args.key)
             print(handle.id)
@@ -27,6 +30,7 @@ async def run(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--driver", choices=("postgres", "redis"), default="postgres")
     commands = parser.add_subparsers(dest="command", required=True)
     submit = commands.add_parser("submit")
     submit.add_argument("values", nargs="*", type=int)
@@ -38,7 +42,12 @@ def main() -> None:
 
     try:
         asyncio.run(run(args))
-    except (TaskFailedError, TaskNotFoundError, TaskResultTimeoutError) as error:
+    except (
+        TaskCancelledError,
+        TaskFailedError,
+        TaskNotFoundError,
+        TaskResultTimeoutError,
+    ) as error:
         print(error, file=sys.stderr)
         raise SystemExit(1) from None
 

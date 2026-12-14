@@ -7,6 +7,8 @@ python -m asynctasq --help
 python -m asynctasq worker --help
 python -m asynctasq migrate --help
 python -m asynctasq tasks inspect --help
+python -m asynctasq tasks cancel --help
+python -m asynctasq tasks workers --help
 python -m asynctasq tasks prune --help
 python -m asynctasq publish --help
 ```
@@ -23,6 +25,7 @@ python -m asynctasq worker --task-module myapp.tasks --queues high,default --con
 | `--task-module MODULE` | Imports a module before consuming. Repeat for multiple modules. These arguments replace `ASYNCTASQ_TASK_MODULES` for this worker. |
 | `--queues NAME[,NAME...]` | Queues in polling order. Defaults to `default`. |
 | `--concurrency N` | Maximum concurrent task executions. Must be positive. Defaults to 10. |
+| `--heartbeat-interval SECONDS` | Sets the heartbeat interval. Defaults to 60 seconds. |
 | `--repository-keep-completed-tasks` | Retains completed records on drivers that support retention. |
 | `--task-defaults-retry-strategy fixed\|exponential` | Overrides retry strategy in the worker. |
 
@@ -57,6 +60,21 @@ The command prints JSON with the task state, queue, attempt counts, timestamps, 
 failure summary. Unknown task IDs produce an error and exit status 1. Use the result client to
 retrieve a task's return value. [Durable PostgreSQL example](examples/postgres-results.md)
 
+Inspection includes `cancel_requested` while a running job has a pending cancellation. Run
+`tasks inspect --driver redis` for a job in the [Redis durable preview](redis-durable-preview.md).
+
+## Task cancellation and worker health
+
+```sh
+python -m asynctasq tasks cancel "$task_id"
+python -m asynctasq tasks workers --limit 100
+```
+
+`cancel` returns the public task UUID and a status of `cancelled`, `requested`, `unsupported`, or
+`already_finished`. Use `--driver redis` for the Redis preview. `workers` returns live PostgreSQL
+worker sessions with queue coverage, active count, and expiry. It accepts a limit up to 1,000.
+[Cancellation outcomes](postgres-job-lifecycle.md#cancel-a-job) · [Worker health](monitoring.md#durable-postgresql-worker-health)
+
 ## Task retention
 
 Prune finished durable jobs when their results and submission keys have served their retention
@@ -70,6 +88,7 @@ python -m asynctasq tasks prune --older-than 604800 --limit 1000
 Set `--older-than` in seconds and repeat the command for additional batches. Running, queued,
 and delayed jobs stay eligible. A submission key becomes reusable when its job is pruned.
 Grant the maintenance role `USAGE` on the schema and `SELECT` and `DELETE` on the durable table.
+Use `--driver redis` for a batch of up to 1,000 jobs in the Redis preview.
 [Durable lifecycle](postgres-job-lifecycle.md#submission-keys-and-retention)
 
 ## Publish command

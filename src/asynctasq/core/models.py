@@ -47,6 +47,9 @@ class QueueStats:
     failed_total: int = 0
     avg_duration_ms: float | None = None
     throughput_per_minute: float | None = None
+    cancelled_total: int | None = None
+    count_scope: str | None = None
+    truncated: bool = False
 
 
 @dataclass
@@ -54,9 +57,13 @@ class WorkerInfo:
     """Basic worker information from driver."""
 
     worker_id: str
-    status: str  # "active", "idle", "down"
+    status: str  # "active", "idle", "draining", "down"
     current_task_id: str | None = None
     tasks_processed: int = 0
     uptime_seconds: int = 0
     last_heartbeat: datetime | None = None
     load_percentage: float = 0.0
+    queues: tuple[str, ...] = ()
+    active_tasks: int | None = None
+    expires_at: datetime | None = None
+    session_id: str | None = None

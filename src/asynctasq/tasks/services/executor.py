@@ -8,6 +8,7 @@ See docs/error-handling-architecture.md for complete documentation.
 from __future__ import annotations
 
 import asyncio
+from inspect import iscoroutinefunction
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -67,6 +68,19 @@ class TaskExecutor:
         self.serializer = serializer
         self.repository = repository
         self._config = config
+
+    @staticmethod
+    def supports_cancellation(task: BaseTask) -> bool:
+        """Identify execution that stays on the worker's event loop."""
+        from asynctasq.tasks.types import AsyncTask, FunctionTask
+
+        if isinstance(task, FunctionTask):
+            return (
+                type(task).run is FunctionTask.run
+                and not task._use_process
+                and iscoroutinefunction(task.func)
+            )
+        return isinstance(task, AsyncTask) and type(task).run is AsyncTask.run
 
     async def execute(self, task: BaseTask, timeout: float | None = None) -> Any:
         """Execute task with timeout (framework entry point).

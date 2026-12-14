@@ -12,10 +12,13 @@ from uuid import uuid4
 
 from redis.asyncio import BlockingConnectionPool, Redis
 from redis.asyncio.client import Pipeline
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from redis.exceptions import AuthenticationError, NoScriptError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
+from ._redis_jobs import RedisJobStore
 from ._redis_leases import (
     CLAIM,
     DEFAULT_VISIBILITY_TIMEOUT,
@@ -120,9 +123,21 @@ class RedisDriver(BaseDriver):
     keep_completed_tasks: bool = False
     warmup_connections: int = 0  # Number of connections to pre-establish (0 = disabled)
     delayed_task_interval: float = 1.0  # Interval in seconds for background delayed task processing
+    durable_namespace: str | None = field(default=None, kw_only=True)
+    _job_store: RedisJobStore | None = field(default=None, init=False, repr=False, compare=False)
     client: Redis | None = field(default=None, init=False, repr=False)
     _delayed_task_bg: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _delayed_queues: set[str] = field(default_factory=set, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.durable_namespace is not None:
+            self._job_store = RedisJobStore(self, self.durable_namespace)
+
+    def _require_queue_only(self) -> None:
+        if self._job_store is not None:
+            raise RuntimeError(
+                "Queue-only operations require a Redis driver without a durable namespace"
+            )
 
     async def connect(self) -> None:
         """Initialize Redis connection with pooling (connection is lazy)."""
@@ -141,6 +156,7 @@ class RedisDriver(BaseDriver):
             # Keep timeouts controlled by the URL across redis-py versions.
             socket_timeout=None,
             socket_connect_timeout=None,
+            **({"retry": Retry(NoBackoff(), 0)} if self._job_store is not None else {}),
             **redis_tls_options(self.url),
         )
         self.client = Redis.from_pool(pool)
@@ -160,6 +176,7 @@ class RedisDriver(BaseDriver):
         Args:
             queue_name: Name of the queue to monitor for delayed tasks
         """
+        self._require_queue_only()
         _queue_key(queue_name)
         self._delayed_queues.add(queue_name)
 
@@ -246,6 +263,7 @@ class RedisDriver(BaseDriver):
         max_attempts: int = 3,
     ) -> None:
         """Enqueue an immediate job or schedule it using the Redis server clock."""
+        self._require_queue_only()
         key = _queue_key(queue_name)
         entry = encode_entry(task_data, max(0, delay_seconds), visibility_timeout)
         if delay_seconds > 0:
@@ -258,6 +276,7 @@ class RedisDriver(BaseDriver):
 
     async def dequeue(self, queue_name: str, poll_seconds: int = 0) -> bytes | None:
         """Claim a FIFO job and atomically record its visibility deadline."""
+        self._require_queue_only()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + poll_seconds
         key = _queue_key(queue_name)
@@ -293,6 +312,7 @@ class RedisDriver(BaseDriver):
 
     async def nack(self, queue_name: str, receipt_handle: bytes) -> None:
         """Return the current lease to the queue without affecting a newer delivery."""
+        self._require_queue_only()
         if not isinstance(receipt_handle, RedisReceipt):
             await self._requeue(queue_name, receipt_handle, "processing")
             return
@@ -307,6 +327,7 @@ class RedisDriver(BaseDriver):
     async def _requeue(
         self, queue_name: str, raw_bytes: bytes, source: Literal["processing", "dead"]
     ) -> bool:
+        self._require_queue_only()
         key = _queue_key(queue_name)
         removed = await self._run_script(
             _REQUEUE_TASK,
@@ -323,6 +344,7 @@ class RedisDriver(BaseDriver):
         await self._finish_task(queue_name, receipt_handle, "failed")
 
     async def _finish_task(self, queue_name: str, receipt_handle: bytes, status: str) -> None:
+        self._require_queue_only()
         key = _queue_key(queue_name)
         if not isinstance(receipt_handle, RedisReceipt):
             keys = [f"{key}:processing", f"{key}:stats:{status}"]
@@ -356,7 +378,7 @@ class RedisDriver(BaseDriver):
         Returns:
             Task count based on parameters
         """
-
+        self._require_queue_only()
         if self.client is None:
             await self.connect()
             assert self.client is not None
@@ -396,6 +418,7 @@ class RedisDriver(BaseDriver):
         More advanced stats (avg_duration, throughput) are not collected here and
         will return defaults.
         """
+        self._require_queue_only()
         if self.client is None:
             await self.connect()
             assert self.client is not None
@@ -426,6 +449,7 @@ class RedisDriver(BaseDriver):
 
         Uses SCAN to avoid blocking Redis in production.
         """
+        self._require_queue_only()
         if self.client is None:
             await self.connect()
             assert self.client is not None
@@ -462,6 +486,7 @@ class RedisDriver(BaseDriver):
 
         Implementation is intentionally conservative: sums per-queue counters.
         """
+        self._require_queue_only()
         if self.client is None:
             await self.connect()
             assert self.client is not None
@@ -513,6 +538,7 @@ class RedisDriver(BaseDriver):
         Returns raw serialized bytes as stored in Redis, allowing the caller
         to deserialize using the appropriate serializer.
         """
+        self._require_queue_only()
         if self.client is None:
             await self.connect()
             assert self.client is not None
@@ -610,6 +636,7 @@ class RedisDriver(BaseDriver):
         Returns:
             True if deleted from any list, False if not found
         """
+        self._require_queue_only()
         if self.client is None:
             await self.connect()
             assert self.client is not None
@@ -654,6 +681,8 @@ class RedisDriver(BaseDriver):
 
         Best-effort: scans keys `worker:*` and builds worker dicts.
         """
+        if self._job_store is not None:
+            return []
         if self.client is None:
             await self.connect()
             assert self.client is not None

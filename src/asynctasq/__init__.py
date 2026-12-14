@@ -33,6 +33,8 @@ from asynctasq.core.dispatcher import Dispatcher, cleanup
 from asynctasq.core.driver_factory import DriverFactory
 from asynctasq.core.postgres_results import (
     PostgresResultClient,
+    RedisResultClient,
+    TaskCancelledError,
     TaskFailedError,
     TaskHandle,
     TaskInspection,
@@ -42,6 +44,7 @@ from asynctasq.core.postgres_results import (
     TaskStatus,
 )
 from asynctasq.core.worker import Worker
+from asynctasq.drivers._jobs import TaskCancellation
 
 # Integrations
 from asynctasq.integrations.fastapi import AsyncTasQIntegration
@@ -195,11 +198,14 @@ __all__ = [
     "init",
     # Durable PostgreSQL results
     "PostgresResultClient",
+    "RedisResultClient",
     "TaskHandle",
     "TaskInspection",
     "TaskStatus",
     "TaskNotFoundError",
     "TaskFailedError",
+    "TaskCancellation",
+    "TaskCancelledError",
     "TaskResultTimeoutError",
     "TaskResultDecodeError",
     # Task Types

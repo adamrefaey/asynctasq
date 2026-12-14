@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 
 from asynctasq.config import Config
 from asynctasq.core.models import QueueStats, TaskInfo, WorkerInfo
+from asynctasq.drivers._postgres_jobs import postgres_job_store
 from asynctasq.tasks.services.executor import TaskExecutor
 from asynctasq.tasks.services.repository import TaskRepository
 from asynctasq.tasks.services.serializer import TaskSerializer
@@ -64,6 +65,9 @@ class MonitoringService:
             failed_total=raw.get("failed_total", 0),
             avg_duration_ms=raw.get("avg_duration_ms"),
             throughput_per_minute=raw.get("throughput_per_minute"),
+            cancelled_total=raw.get("cancelled_total"),
+            count_scope=raw.get("count_scope"),
+            truncated=raw.get("truncated", False),
         )
 
     async def get_all_queue_stats(self) -> list[QueueStats]:
@@ -89,14 +93,19 @@ class MonitoringService:
         """
         return await self.driver.get_global_stats()
 
-    async def get_worker_stats(self) -> list[WorkerInfo]:
+    async def get_worker_stats(self, *, limit: int = 100) -> list[WorkerInfo]:
         """
         Get statistics for all active workers.
 
         Returns:
             List of WorkerInfo models
         """
-        raw_workers = await self.driver.get_worker_stats()
+        store = postgres_job_store(self.driver)
+        raw_workers = (
+            await store.health.list(limit)
+            if store is not None
+            else await self.driver.get_worker_stats()
+        )
         workers = []
         for raw in raw_workers:
             last_heartbeat = None
@@ -124,6 +133,10 @@ class MonitoringService:
                     uptime_seconds=raw.get("uptime_seconds", 0),
                     last_heartbeat=last_heartbeat,
                     load_percentage=raw.get("load_percentage", 0.0),
+                    queues=tuple(raw.get("queues") or ()),
+                    active_tasks=raw.get("active_tasks"),
+                    expires_at=raw.get("expires_at"),
+                    session_id=raw.get("session_id"),
                 )
             )
         return workers

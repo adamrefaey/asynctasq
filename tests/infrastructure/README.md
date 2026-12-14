@@ -21,14 +21,20 @@ For both unit and integration tests, run `just ci` while the services are up. To
 
 The session fixture in [`tests/conftest.py`](../conftest.py) runs the PostgreSQL and MySQL queue migrations when integration tests are collected. The database images load the [PostgreSQL](postgres-init/orm-tables.sql) and [MySQL](mysql-init/orm-tables.sql) ORM fixtures on first initialization. Use `down --volumes` only to reset the local test data and rerun database initialization.
 
+The Redis AOF crash test starts a private server on a Unix socket so it can kill and restart the
+process without touching the Compose service. Install `redis-server` on a POSIX test host to run
+that case. The Linux release workflow provides the binary.
+
 [`verify_release_install.py`](verify_release_install.py) checks the wheel's version, event loop, architecture, and basic client behavior in the release workflow.
 
-With PostgreSQL running, use [`verify_postgres_wheel.py`](verify_postgres_wheel.py) to test the
-durable results example from a built wheel. Replace the path below with the wheel produced by
-`uv build --wheel`. The check creates a dedicated table and runs the producer, worker, and
-result reader as separate processes.
+With PostgreSQL and Redis running, use [`verify_durable_wheel.py`](verify_durable_wheel.py) to
+test durable results from a built wheel. Replace the path below with the wheel produced by
+`uv build --wheel`. Each run isolates its jobs in a temporary table or namespace and starts
+the producer, worker, and result reader as separate processes.
 
 ```sh
 uv run --no-project --isolated --no-build --with "/path/to/asynctasq.whl[postgres]" \
-  python -I tests/infrastructure/verify_postgres_wheel.py
+  python -I tests/infrastructure/verify_durable_wheel.py postgres
+uv run --no-project --isolated --no-build --with "/path/to/asynctasq.whl[redis]" \
+  python -I tests/infrastructure/verify_durable_wheel.py redis
 ```

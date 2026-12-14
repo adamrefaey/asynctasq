@@ -16,13 +16,14 @@ from rich.panel import Panel
 from rich.table import Table
 
 from asynctasq.config import Config
-from asynctasq.drivers._postgres_jobs import (
+from asynctasq.drivers._jobs import (
     MAX_RESULT_BYTES,
-    ExpiredPostgresJob,
+    JobClaim,
     JobFailure,
-    PostgresJobClaim,
-    postgres_job_store,
+    RecoveredJob,
+    durable_job_store,
 )
+from asynctasq.drivers._postgres_jobs import postgres_job_store
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.drivers.retry_utils import calculate_retry_delay
 from asynctasq.monitoring import EventRegistry, EventType, TaskEvent, WorkerEvent
@@ -32,6 +33,8 @@ from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
 from asynctasq.tasks import BaseTask
 from asynctasq.tasks.services.executor import TaskExecutor
 from asynctasq.tasks.services.serializer import TaskSerializer
+
+from ._job_lease import ActiveJobLease
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +88,7 @@ class Worker:
             raise ValueError("Worker heartbeat_interval must be positive and finite")
 
         self.queue_driver = queue_driver
+        self._durable_jobs = durable_job_store(queue_driver)
         self._postgres_jobs = postgres_job_store(queue_driver)
         self.queues = list(queues) if queues else ["default"]
         self.concurrency = concurrency
@@ -108,6 +112,7 @@ class Worker:
         self._tasks_processed = 0
         self._start_time: datetime | None = None
         self._heartbeat_task: asyncio.Task[None] | None = None
+        self._worker_session: uuid.UUID | None = None
         self._process_manager: ProcessPoolManager | None = None
         self._config = config if config is not None else Config.get()
         self._task_serializer = TaskSerializer(self.serializer, config=self._config)
@@ -173,14 +178,15 @@ class Worker:
                     self._active_workers.add(self)
                     resources.push_async_callback(self._cleanup)
                     await self.queue_driver.connect()
-                    if self._postgres_jobs is not None:
-                        await self._postgres_jobs.ready()
-                    start_delayed_processor = getattr(
-                        self.queue_driver, "start_delayed_processor", None
-                    )
-                    if start_delayed_processor is not None:
-                        for queue in self.queues:
-                            start_delayed_processor(queue)
+                    if self._durable_jobs is not None:
+                        await self._durable_jobs.ready()
+                        if self._postgres_jobs is not None:
+                            self._worker_session = uuid.uuid4()
+                    else:
+                        start_delayed = getattr(self.queue_driver, "start_delayed_processor", None)
+                        if start_delayed is not None:
+                            for queue in self.queues:
+                                start_delayed(queue)
                     if (
                         self.process_pool_size is not None
                         or self.process_pool_max_tasks_per_child is not None
@@ -209,7 +215,10 @@ class Worker:
                         )
                     )
                     self._heartbeat_task = asyncio.create_task(
-                        self._heartbeat_loop(), name=f"{self.worker_id}-heartbeat"
+                        self._persisted_heartbeat_loop()
+                        if self._worker_session is not None
+                        else self._heartbeat_loop(),
+                        name=f"{self.worker_id}-heartbeat",
                     )
                     # Let a pending fetch return its receipt before releasing the driver.
                     polling = asyncio.create_task(self._run(), name=f"{self.worker_id}-poll")
@@ -263,6 +272,21 @@ class Worker:
         for worker in Worker._signal_workers:
             worker._handle_shutdown()
 
+    def _heartbeat_event(self) -> WorkerEvent:
+        uptime = (
+            int((datetime.now(UTC) - self._start_time).total_seconds()) if self._start_time else 0
+        )
+        return WorkerEvent(
+            event_type=EventType.WORKER_HEARTBEAT,
+            worker_id=self.worker_id,
+            hostname=self.hostname,
+            freq=self.heartbeat_interval,
+            active=len(self._tasks),
+            processed=self._tasks_processed,
+            queues=tuple(self.queues),
+            uptime_seconds=uptime,
+        )
+
     async def _heartbeat_loop(self) -> None:
         """Emit periodic heartbeat events for worker health monitoring.
 
@@ -276,29 +300,33 @@ class Worker:
                 if not self._running:
                     break
 
-                uptime = (
-                    int((datetime.now(UTC) - self._start_time).total_seconds())
-                    if self._start_time
-                    else 0
-                )
-
-                await EventRegistry.emit(
-                    WorkerEvent(
-                        event_type=EventType.WORKER_HEARTBEAT,
-                        worker_id=self.worker_id,
-                        hostname=self.hostname,
-                        freq=self.heartbeat_interval,
-                        active=len(self._tasks),
-                        processed=self._tasks_processed,
-                        queues=tuple(self.queues),
-                        uptime_seconds=uptime,
-                    )
-                )
+                await EventRegistry.emit(self._heartbeat_event())
 
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.warning("Failed to send heartbeat: %s", e)
+
+    async def _persisted_heartbeat_loop(self) -> None:
+        store = self._postgres_jobs
+        session = self._worker_session
+        assert store is not None and session is not None
+        while True:
+            try:
+                await store.health.heartbeat(
+                    session,
+                    worker_id=self.worker_id,
+                    queues=self.queues,
+                    active=len(self._tasks),
+                    concurrency=self.concurrency,
+                    processed=self._tasks_processed,
+                    draining=not self._running,
+                    lifetime=self.heartbeat_interval * 3,
+                )
+            except Exception:
+                logger.warning("Could not record heartbeat for worker %s", self.worker_id)
+            EventRegistry.emit_nowait(self._heartbeat_event())
+            await asyncio.sleep(self.heartbeat_interval)
 
     async def _run(self) -> None:
         """Reserve a slot before claiming a delivery in configured queue priority order."""
@@ -330,7 +358,12 @@ class Worker:
                     await asyncio.sleep(0.1)
                 continue
             task_data, queue_name = fetch_result
-            if isinstance(task_data, ExpiredPostgresJob):
+            if isinstance(task_data, RecoveredJob):
+                if task_data.failure is None:
+                    self._record_durable_cancel(
+                        str(task_data.task_id), task_data.task_name, queue_name, task_data.attempts
+                    )
+                    continue
                 self._tasks_processed += 1
                 EventRegistry.emit_nowait(
                     TaskEvent(
@@ -340,7 +373,7 @@ class Worker:
                         queue=queue_name,
                         worker_id=self.worker_id,
                         attempt=task_data.attempts,
-                        error=JobFailure.LEASE_EXPIRED.summary,
+                        error=task_data.failure.summary,
                     )
                 )
                 continue
@@ -359,7 +392,7 @@ class Worker:
 
     async def _fetch_task(
         self,
-    ) -> tuple[bytes | PostgresJobClaim | ExpiredPostgresJob, str] | None:
+    ) -> tuple[bytes | JobClaim | RecoveredJob, str] | None:
         """Fetch next available task from configured queues in priority order.
 
         Iterates through queues in order until a task is found. Returns None if all queues
@@ -367,12 +400,12 @@ class Worker:
 
         Returns
         -------
-        tuple[bytes | PostgresJobClaim | ExpiredPostgresJob, str] | None
+        tuple[bytes | JobClaim | RecoveredJob, str] | None
             A delivery or recovered failure, and its queue.
         """
         for queue_name in self.queues:
-            if self._postgres_jobs is not None:
-                task_data = await self._postgres_jobs.claim(queue_name)
+            if self._durable_jobs is not None:
+                task_data = await self._durable_jobs.claim(queue_name)
             elif self._poll_seconds:
                 task_data = await self.queue_driver.dequeue(
                     queue_name, poll_seconds=self._poll_seconds
@@ -383,9 +416,9 @@ class Worker:
                 return (task_data, queue_name)
         return None
 
-    async def _process_task(self, task_data: bytes | PostgresJobClaim, queue_name: str) -> None:
+    async def _process_task(self, task_data: bytes | JobClaim, queue_name: str) -> None:
         """Deserialize, execute, and settle one queue delivery."""
-        if isinstance(task_data, PostgresJobClaim):
+        if isinstance(task_data, JobClaim):
             await self._process_durable_job(task_data)
             return
 
@@ -455,8 +488,17 @@ class Worker:
             )
             logger.info("Task %s completed successfully", task._task_id)
 
-    async def _process_durable_job(self, claim: PostgresJobClaim) -> None:
-        store = self._postgres_jobs
+    async def _process_durable_job(self, claim: JobClaim) -> None:
+        store = self._durable_jobs
+        assert store is not None
+        lease = ActiveJobLease(claim, store)
+        try:
+            await self._execute_durable_job(claim, lease)
+        finally:
+            await lease.close()
+
+    async def _execute_durable_job(self, claim: JobClaim, lease: ActiveJobLease) -> None:
+        store = self._durable_jobs
         assert store is not None
         start_time = datetime.now(UTC)
         try:
@@ -475,20 +517,41 @@ class Worker:
             await store.reschedule(claim, max(1, claim.retry_delay), before_start=True)
             return
 
-        attempt = await store.start(claim)
-        if attempt is None:
+        if not lease.live():
+            return
+        cancellable = self._task_executor.supports_cancellation(task)
+        attempt = await store.start(claim, cancellable=cancellable)
+        if attempt is None or not lease.live():
             return
         task._current_attempt = attempt
         task.config["max_attempts"] = claim.max_attempts
         task.config["retry_delay"] = claim.retry_delay
         self._emit_task_started(task, claim.queue)
 
+        interrupt = asyncio.timeout(None) if cancellable else None
         try:
-            value = await self._task_executor.execute(task)
+            if cancellable:
+                assert interrupt is not None
+                async with interrupt:
+                    lease.track(interrupt)
+                    try:
+                        value = await self._task_executor.execute(task)
+                    finally:
+                        lease.track(None)
+            else:
+                value = await self._task_executor.execute(task)
         except Exception as error:
-            await self._handle_durable_execution_failure(claim, task, error)
+            if not lease.live():
+                return
+            if interrupt is not None and interrupt.expired():
+                if await store.finish(claim) == "cancelled":
+                    self._record_task_cancel(task, claim.queue)
+            else:
+                await self._handle_durable_execution_failure(claim, task, error)
             return
 
+        if not lease.live():
+            return
         try:
             result = self.serializer.serialize({"result": value})
             if len(result) > MAX_RESULT_BYTES:
@@ -497,14 +560,34 @@ class Worker:
             await self._fail_durable_job(claim, task, JobFailure.RESULT_ENCODING, error)
             return
 
-        if await store.finish(claim, result=result):
+        outcome = await store.finish(claim, result=result)
+        if outcome == "cancelled":
+            self._record_task_cancel(task, claim.queue)
+        elif outcome == "succeeded":
             self._tasks_processed += 1
             self._emit_task_completed(task, claim.queue, start_time)
 
+    def _record_task_cancel(self, task: BaseTask, queue: str) -> None:
+        assert task._task_id is not None
+        self._record_durable_cancel(task._task_id, type(task).__name__, queue, task.current_attempt)
+
+    def _record_durable_cancel(self, task_id: str, name: str, queue: str, attempt: int) -> None:
+        self._tasks_processed += 1
+        EventRegistry.emit_nowait(
+            TaskEvent(
+                event_type=EventType.TASK_CANCELLED,
+                task_id=task_id,
+                task_name=name,
+                queue=queue,
+                worker_id=self.worker_id,
+                attempt=attempt,
+            )
+        )
+
     async def _handle_durable_execution_failure(
-        self, claim: PostgresJobClaim, task: BaseTask, error: Exception
+        self, claim: JobClaim, task: BaseTask, error: Exception
     ) -> None:
-        store = self._postgres_jobs
+        store = self._durable_jobs
         assert store is not None
         failure = (
             JobFailure.EXECUTION_TIMEOUT
@@ -515,7 +598,10 @@ class Worker:
             delay = calculate_retry_delay(
                 claim.retry_strategy, claim.retry_delay, task.current_attempt
             )
-            if await store.reschedule(claim, delay):
+            outcome = await store.reschedule(claim, delay)
+            if outcome == "cancelled":
+                self._record_task_cancel(task, claim.queue)
+            elif outcome == "queued":
                 EventRegistry.emit_nowait(
                     TaskEvent(
                         event_type=EventType.TASK_REENQUEUED,
@@ -532,14 +618,17 @@ class Worker:
 
     async def _fail_durable_job(
         self,
-        claim: PostgresJobClaim,
+        claim: JobClaim,
         task: BaseTask,
         failure: JobFailure,
         error: Exception,
     ) -> None:
-        store = self._postgres_jobs
+        store = self._durable_jobs
         assert store is not None
-        if await store.finish(claim, failure=failure):
+        outcome = await store.finish(claim, failure=failure)
+        if outcome == "cancelled":
+            self._record_task_cancel(task, claim.queue)
+        elif outcome == "failed":
             self._tasks_processed += 1
             EventRegistry.emit_nowait(
                 TaskEvent(
@@ -585,11 +674,11 @@ class Worker:
                 exc_info=True,
             )
 
-    async def _nack(self, queue_name: str, task_data: bytes | PostgresJobClaim) -> None:
+    async def _nack(self, queue_name: str, task_data: bytes | JobClaim) -> None:
         try:
-            if isinstance(task_data, PostgresJobClaim):
-                assert self._postgres_jobs is not None
-                await self._postgres_jobs.reschedule(task_data, 0, before_start=True)
+            if isinstance(task_data, JobClaim):
+                assert self._durable_jobs is not None
+                await self._durable_jobs.reschedule(task_data, 0, before_start=True)
             else:
                 await self._settle(self.queue_driver.nack, queue_name, task_data)
         except Exception:
@@ -745,14 +834,19 @@ class Worker:
         self._running = False
         logger.info("Waiting for running tasks to complete...")
         try:
+            if self._tasks:
+                await asyncio.wait(self._tasks)
+        finally:
             if self._heartbeat_task is not None:
                 self._heartbeat_task.cancel()
                 await asyncio.gather(self._heartbeat_task, return_exceptions=True)
                 self._heartbeat_task = None
-
-            if self._tasks:
-                await asyncio.wait(self._tasks)
-        finally:
+            if self._worker_session is not None and self._postgres_jobs is not None:
+                try:
+                    await self._postgres_jobs.health.forget(self._worker_session)
+                except Exception:
+                    logger.warning("Could not remove heartbeat for worker %s", self.worker_id)
+                self._worker_session = None
             self._active_workers.discard(self)
             last_worker = not self._active_workers
             if not self._uses_driver(self.queue_driver) and not _dispatcher_owns_driver(

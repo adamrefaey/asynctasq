@@ -308,102 +308,41 @@ class TestFunctionResolver:
         finally:
             Path(temp_file).unlink()
 
-    def test_get_module_regular_module_from_file_spec_none(self):
-        """Test get_module with regular module from file when spec is None."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("def test_func():\n    return 'test'\n")
-            temp_file = f.name
+    @pytest.mark.parametrize("has_spec", [False, True], ids=["no-spec", "no-loader"])
+    def test_get_module_regular_module_from_file_invalid_spec(self, tmp_path, has_spec):
+        path = tmp_path / "_asynctasq_missing_test_module.py"
+        path.touch()
+        spec = Mock(loader=None) if has_spec else None
+        with (
+            patch("importlib.util.spec_from_file_location", return_value=spec),
+            pytest.raises(ImportError, match="Failed to load spec"),
+        ):
+            FunctionResolver.get_module(path.stem, str(path))
 
-        try:
-            with patch(
-                "builtins.__import__",
-                side_effect=ModuleNotFoundError("No module named 'test_module'"),
-            ):
-                with patch("importlib.util.spec_from_file_location", return_value=None):
-                    with pytest.raises(ImportError, match="Failed to load spec"):
-                        FunctionResolver.get_module("test_module", module_file=temp_file)
-        finally:
-            Path(temp_file).unlink()
-
-    def test_get_module_regular_module_from_file_loader_none(self):
-        """Test get_module with regular module from file when spec.loader is None."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("def test_func():\n    return 'test'\n")
-            temp_file = f.name
-
-        try:
-            mock_spec = MagicMock()
-            mock_spec.loader = None
-            with patch(
-                "builtins.__import__",
-                side_effect=ModuleNotFoundError("No module named 'test_module'"),
-            ):
-                with patch("importlib.util.spec_from_file_location", return_value=mock_spec):
-                    with pytest.raises(ImportError, match="Failed to load spec"):
-                        FunctionResolver.get_module("test_module", module_file=temp_file)
-        finally:
-            Path(temp_file).unlink()
-
-    def test_get_module_regular_module_from_file_exec_module_not_found_error(self):
-        """Test get_module with regular module from file when exec_module raises ModuleNotFoundError."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("def test_func():\n    return 'test'\n")
-            temp_file = f.name
-
-        try:
-            mock_spec = MagicMock()
-            mock_loader = MagicMock()
-            mock_spec.loader = mock_loader
-            mock_loader.exec_module.side_effect = ModuleNotFoundError("missing_module")
-
-            with patch(
-                "builtins.__import__",
-                side_effect=ModuleNotFoundError("No module named 'test_module'"),
-            ):
-                with patch("importlib.util.spec_from_file_location", return_value=mock_spec):
-                    with patch("importlib.util.module_from_spec") as mock_module_from_spec:
-                        # Use Mock instead of MagicMock to avoid semaphore leaks
-                        mock_module = Mock()
-                        mock_module_from_spec.return_value = mock_module
-                        with pytest.raises(ImportError, match="has missing dependencies"):
-                            FunctionResolver.get_module("test_module", module_file=temp_file)
-        finally:
-            Path(temp_file).unlink()
-
-    def test_get_module_regular_module_from_file_exec_module_general_error(self):
-        """Test get_module with regular module from file when exec_module raises general Exception."""
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
-            f.write("def test_func():\n    return 'test'\n")
-            temp_file = f.name
-
-        try:
-            mock_spec = MagicMock()
-            mock_loader = MagicMock()
-            mock_spec.loader = mock_loader
-            mock_loader.exec_module.side_effect = ValueError("some error")
-
-            with patch(
-                "builtins.__import__",
-                side_effect=ModuleNotFoundError("No module named 'test_module'"),
-            ):
-                with patch("importlib.util.spec_from_file_location", return_value=mock_spec):
-                    with patch("importlib.util.module_from_spec") as mock_module_from_spec:
-                        # Use Mock instead of MagicMock to avoid semaphore leaks
-                        mock_module = Mock()
-                        mock_module_from_spec.return_value = mock_module
-                        with pytest.raises(ValueError, match="some error"):
-                            FunctionResolver.get_module("test_module", module_file=temp_file)
-        finally:
-            Path(temp_file).unlink()
+    @pytest.mark.parametrize(
+        ("body", "error", "message"),
+        [
+            (
+                "raise ModuleNotFoundError(name='missing_dependency')",
+                ImportError,
+                "has missing dependencies",
+            ),
+            ("raise ValueError('some error')", ValueError, "some error"),
+        ],
+    )
+    def test_get_module_regular_module_from_file_removes_failed_import(
+        self, tmp_path, body, error, message
+    ):
+        path = tmp_path / "_asynctasq_failed_test_module.py"
+        path.write_text(body, encoding="utf-8")
+        with pytest.raises(error, match=message):
+            FunctionResolver.get_module(path.stem, str(path))
+        assert path.stem not in sys.modules
 
     def test_get_module_regular_module_no_file_reraise_error(self):
-        """Test get_module with regular module when __import__ fails and no module_file provided."""
-        with patch(
-            "builtins.__import__",
-            side_effect=ModuleNotFoundError("No module named 'nonexistent_module'"),
-        ):
-            with pytest.raises(ModuleNotFoundError, match="No module named 'nonexistent_module'"):
-                FunctionResolver.get_module("nonexistent_module", module_file=None)
+        name = "asynctasq._missing_test_module"
+        with pytest.raises(ModuleNotFoundError, match="No module named"):
+            FunctionResolver.get_module(name)
 
     def test_clear_cache(self):
         """Test clear_cache method."""

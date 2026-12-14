@@ -30,8 +30,9 @@ Configure all parties that write or decode queued tasks consistently. Drain the 
 | `ASYNCTASQ_REDIS_MAX_CONNECTIONS` | `100` |
 | `ASYNCTASQ_REDIS_WARMUP_CONNECTIONS` | `0` |
 | `ASYNCTASQ_REDIS_DELAYED_TASK_INTERVAL` | `1.0` seconds |
+| `ASYNCTASQ_REDIS_DURABLE_NAMESPACE` | Unset. Enables the standalone durable preview when set. |
 
-Use a database number from 0 to 15. A database selected in the URL takes precedence over `ASYNCTASQ_REDIS_DB`. Use `rediss://` for a TLS endpoint. [Redis driver](queue-drivers.md#redis-driver)
+Use a database number from 0 to 15. A database selected in the URL takes precedence over `ASYNCTASQ_REDIS_DB`. Use `rediss://` for a TLS endpoint. [Redis driver](queue-drivers.md#redis-driver) · [Durable preview requirements](redis-durable-preview.md)
 
 ## PostgreSQL and MySQL
 

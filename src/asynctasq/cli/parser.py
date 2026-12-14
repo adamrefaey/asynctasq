@@ -44,23 +44,7 @@ def _add_postgres_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None = None) -> None:
-    """Add common driver configuration arguments to a parser.
-
-    Args:
-        parser: Argument parser to add driver arguments to
-        default_driver: Optional default driver value to use if not specified
-    """
-    # Driver selection
-    parser.add_argument(
-        "--driver",
-        type=str,
-        choices=list(DRIVERS),
-        default=default_driver,
-        help="Queue backend",
-    )
-
-    # Redis options
+def _add_redis_args(parser: argparse.ArgumentParser) -> None:
     redis_group = parser.add_argument_group("Redis options")
     redis_group.add_argument(
         "--redis-url",
@@ -82,6 +66,35 @@ def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None 
         type=int,
         help="Redis max connections (default: 100)",
     )
+    redis_group.add_argument(
+        "--redis-durable-namespace",
+        help="Enable the Redis durable jobs preview in an isolated namespace",
+    )
+
+
+def _add_durable_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--driver", choices=("postgres", "redis"), default="postgres")
+    _add_postgres_args(parser)
+    _add_redis_args(parser)
+
+
+def add_driver_args(parser: argparse.ArgumentParser, default_driver: str | None = None) -> None:
+    """Add common driver configuration arguments to a parser.
+
+    Args:
+        parser: Argument parser to add driver arguments to
+        default_driver: Optional default driver value to use if not specified
+    """
+    # Driver selection
+    parser.add_argument(
+        "--driver",
+        type=str,
+        choices=list(DRIVERS),
+        default=default_driver,
+        help="Queue backend",
+    )
+
+    _add_redis_args(parser)
 
     # SQS options
     sqs_group = parser.add_argument_group("SQS options")
@@ -281,6 +294,12 @@ def create_parser() -> argparse.ArgumentParser:
         help=f"Maximum number of concurrent tasks (default: {DEFAULT_CONCURRENCY})",
         default=DEFAULT_CONCURRENCY,
     )
+    worker_parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        metavar="SECONDS",
+        help="Worker heartbeat interval (default: 60)",
+    )
 
     # Migrate subcommand
     migrate_parser = subparsers.add_parser(
@@ -300,17 +319,26 @@ def create_parser() -> argparse.ArgumentParser:
         help="Force migration even if tables already exist (default: False)",
     )
 
-    tasks_parser = subparsers.add_parser(
-        "tasks", help="Inspect and expire durable PostgreSQL tasks"
-    )
+    tasks_parser = subparsers.add_parser("tasks", help="Manage durable jobs and workers")
     task_commands = tasks_parser.add_subparsers(dest="task_command", required=True)
     inspect_parser = task_commands.add_parser("inspect", help="Read task metadata by ID")
-    inspect_parser.set_defaults(driver="postgres")
     inspect_parser.add_argument("task_id", metavar="TASK_ID", help="Public task UUID")
-    _add_postgres_args(inspect_parser)
+    _add_durable_args(inspect_parser)
+
+    cancel_parser = task_commands.add_parser("cancel", help="Cancel or request cancellation by ID")
+    cancel_parser.add_argument("task_id", metavar="TASK_ID", help="Public task UUID")
+    _add_durable_args(cancel_parser)
+
+    workers_parser = task_commands.add_parser(
+        "workers", help="List live durable PostgreSQL workers"
+    )
+    workers_parser.set_defaults(driver="postgres")
+    workers_parser.add_argument(
+        "--limit", type=_positive_int, default=100, help="Maximum workers to list"
+    )
+    _add_postgres_args(workers_parser)
 
     prune_parser = task_commands.add_parser("prune", help="Delete a batch of finished tasks")
-    prune_parser.set_defaults(driver="postgres")
     prune_parser.add_argument(
         "--older-than",
         type=_positive_int,
@@ -321,7 +349,7 @@ def create_parser() -> argparse.ArgumentParser:
     prune_parser.add_argument(
         "--limit", type=_positive_int, default=1000, help="Maximum rows to delete (default: 1000)"
     )
-    _add_postgres_args(prune_parser)
+    _add_durable_args(prune_parser)
 
     # Publish subcommand
     publish_parser = subparsers.add_parser(

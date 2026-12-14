@@ -1,4 +1,4 @@
-"""Submit and read tasks in an application's durable PostgreSQL table."""
+"""Application clients and handles for durable tasks."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from math import isfinite
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self
 from uuid import UUID
 
 from asynctasq.config import Config
-from asynctasq.drivers._postgres_jobs import PostgresJobSchemaError, postgres_job_store
+from asynctasq.drivers._jobs import TaskCancellation, durable_job_store
+from asynctasq.drivers._postgres_jobs import PostgresJobSchemaError
+from asynctasq.drivers._redis_jobs import RedisDurableConfigError
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
 
 from .dispatcher import Dispatcher
@@ -29,6 +31,7 @@ class TaskStatus(StrEnum):
     RUNNING = "running"
     SUCCEEDED = "succeeded"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +49,7 @@ class TaskInspection:
     finished_at: datetime | None
     error_code: str | None
     error_message: str | None
+    cancel_requested: bool = False
 
 
 class TaskNotFoundError(LookupError):
@@ -62,6 +66,14 @@ class TaskFailedError(RuntimeError):
         super().__init__(f"Task {task_id} failed ({code}). {summary}")
 
 
+class TaskCancelledError(RuntimeError):
+    """The task has a terminal cancelled outcome."""
+
+    def __init__(self, task_id: str) -> None:
+        self.task_id = task_id
+        super().__init__(f"Task {task_id} was cancelled")
+
+
 class TaskResultTimeoutError(TimeoutError):
     """The deadline for waiting on a result expired."""
 
@@ -75,7 +87,7 @@ class TaskHandle:
     """A durable task ID bound to an open result client."""
 
     id: str
-    _client: PostgresResultClient = field(repr=False)
+    _client: _DurableResultClient = field(repr=False)
 
     async def status(self) -> TaskStatus:
         """Read the current persisted task state."""
@@ -85,6 +97,10 @@ class TaskHandle:
         """Wait for the committed result, with an optional timeout in seconds."""
         return await self._client._result(self.id, timeout)
 
+    async def cancel(self) -> TaskCancellation:
+        """Cancel a queued job or request cooperative cancellation of a running job."""
+        return await self._client.cancel(self.id)
+
 
 def _task_uuid(task_id: str) -> UUID:
     try:
@@ -93,12 +109,8 @@ def _task_uuid(task_id: str) -> UUID:
         raise TaskNotFoundError("Invalid durable task ID. Expected a UUID.") from None
 
 
-class PostgresResultClient:
-    """Read and submit tasks using the configured durable PostgreSQL table.
-
-    Use as an async context manager or call `aclose()` in the owning event loop.
-    Pass the worker's serializer when it uses a custom codec.
-    """
+class _DurableResultClient:
+    _driver_name: ClassVar[Literal["postgres", "redis"]]
 
     def __init__(
         self,
@@ -111,12 +123,16 @@ class PostgresResultClient:
             raise ValueError("The result polling interval must be positive and finite")
 
         config = config if config is not None else Config.get()
-        if config.postgres.durable_table is None:
+        if self._driver_name == "postgres" and config.postgres.durable_table is None:
             raise PostgresJobSchemaError(
                 "Set ASYNCTASQ_POSTGRES_DURABLE_TABLE to use PostgreSQL durable results."
             )
-        self._driver = DriverFactory.create("postgres", config)
-        store = postgres_job_store(self._driver)
+        if self._driver_name == "redis" and config.redis.durable_namespace is None:
+            raise RedisDurableConfigError(
+                "Set ASYNCTASQ_REDIS_DURABLE_NAMESPACE to use Redis durable results."
+            )
+        self._driver = DriverFactory.create(self._driver_name, config)
+        store = durable_job_store(self._driver)
         assert store is not None
         self._store = store
         self._dispatcher = Dispatcher(self._driver, serializer, config=config)
@@ -127,10 +143,10 @@ class PostgresResultClient:
 
     def _check_loop(self) -> None:
         if self._closed:
-            raise RuntimeError("The PostgreSQL result client is closed")
+            raise RuntimeError("The durable result client is closed")
         loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not loop:
-            raise RuntimeError("The PostgreSQL result client is in use on another event loop")
+            raise RuntimeError("The durable result client is in use on another event loop")
         self._loop = loop
 
     async def __aenter__(self) -> Self:
@@ -185,7 +201,17 @@ class PostgresResultClient:
             finished_at=row["finished_at"],
             error_code=row["error_code"],
             error_message=row["error_message"],
+            cancel_requested=row["cancel_requested"],
         )
+
+    async def cancel(self, task_id: str) -> TaskCancellation:
+        """Persist a cancellation by public task ID."""
+        self._check_loop()
+        job_id = _task_uuid(task_id)
+        outcome = await self._store.cancel(job_id)
+        if outcome is None:
+            raise TaskNotFoundError(f"Unknown durable task ID {job_id}")
+        return outcome
 
     async def _result(self, task_id: str, timeout: float | None) -> Any:
         if timeout is not None and (not isfinite(timeout) or timeout < 0):
@@ -203,6 +229,8 @@ class PostgresResultClient:
                         return await self._decode_result(row["result"])
                     if row["status"] == TaskStatus.FAILED:
                         raise TaskFailedError(str(job_id), row["error_code"], row["error_message"])
+                    if row["status"] == TaskStatus.CANCELLED:
+                        raise TaskCancelledError(str(job_id))
                     await asyncio.sleep(self._poll_interval)
         except TimeoutError:
             if deadline.expired():
@@ -225,3 +253,19 @@ class PostgresResultClient:
             raise
         except Exception as error:
             raise TaskResultDecodeError("Could not decode the stored task result") from error
+
+
+class PostgresResultClient(_DurableResultClient):
+    """Read and submit tasks using the configured durable PostgreSQL table.
+
+    Use as an async context manager or call `aclose()` in the owning event loop.
+    Pass the worker's serializer when it uses a custom codec.
+    """
+
+    _driver_name = "postgres"
+
+
+class RedisResultClient(_DurableResultClient):
+    """Read and submit tasks in an explicit Redis durable preview namespace."""
+
+    _driver_name = "redis"

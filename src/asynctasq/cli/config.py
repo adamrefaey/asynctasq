@@ -47,6 +47,8 @@ def build_config_overrides(args: argparse.Namespace) -> dict[str, Any]:
         redis_overrides["db"] = args.redis_db
     if hasattr(args, "redis_max_connections") and args.redis_max_connections is not None:
         redis_overrides["max_connections"] = args.redis_max_connections
+    if getattr(args, "redis_durable_namespace", None) is not None:
+        redis_overrides["durable_namespace"] = args.redis_durable_namespace
     if redis_overrides:
         overrides["redis"] = RedisConfig(**redis_overrides)
 

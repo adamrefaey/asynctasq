@@ -17,7 +17,7 @@ Call `init()` at application startup. The CLI worker initializes its event regis
 
 | Source | Events | Fields |
 | --- | --- | --- |
-| Producer and task execution | `task_enqueued`, `task_started`, `task_completed`, `task_reenqueued`, `task_failed` | `task_id`, `task_name`, `queue`, `worker_id`, `attempt`, and optional duration or error details |
+| Producer and task execution | `task_enqueued`, `task_started`, `task_completed`, `task_reenqueued`, `task_failed`, `task_cancelled` | `task_id`, `task_name`, `queue`, `worker_id`, `attempt`, and optional duration or error details |
 | Worker lifecycle | `worker_online`, `worker_heartbeat`, `worker_offline` | `worker_id`, `hostname`, and event-specific fields such as queues, active count, and processed count |
 
 Use heartbeats to estimate worker liveness. They default to 60 seconds. A completion event describes task execution and can precede acknowledgment of the delivery.
@@ -50,3 +50,21 @@ if __name__ == "__main__":
 Use `get_all_queue_stats()` or `get_global_stats()` for wider snapshots. RabbitMQ depth includes delayed tasks, and its processing count covers deliveries held by that driver instance. SQS counts are approximate. A zero historical counter may be a placeholder. Use heartbeat events for worker liveness across backends.
 
 Redis and the SQL drivers support per-task inspection with `get_task_infos(queue=..., limit=..., offset=...)` and `get_task_info_by_id(task_id)`. For SQL dead-letter history, query the configured dead-letter table. SQL administrative operations such as `retry_task()` and `delete_task()` take database row IDs as decimal strings. Restrict these operations to authorized operators. Use the same signing key and serializer as the producer when inspecting signed task records. [Driver behavior](queue-drivers.md)
+
+For durable PostgreSQL, `get_queue_stats(name)` reports ready depth, live claims, and retained
+successful, failed, and cancelled outcomes. It reads up to 1,001 active rows and 1,001 retained
+outcomes for that queue. `count_scope` is `durable_retained`, and `truncated` marks a sample that
+reached its bound. Use `PostgresResultClient.inspect()` for individual durable jobs by public ID.
+
+For the Redis durable preview, use `RedisResultClient.inspect()` for individual jobs. Aggregate
+monitoring and task lists are queue-only operations in Redis. Global statistics and task lists
+are also queue-only operations in PostgreSQL.
+
+## Durable PostgreSQL worker health
+
+Point an observer at the workers' database, current schema, and durable table. Call
+`MonitoringService(driver).get_worker_stats(limit=100)` or run `asynctasq tasks workers`.
+Each live session reports `worker_id`, `session_id`, `queues`, `active_tasks`, `tasks_processed`,
+`last_heartbeat`, `expires_at`, and status (`idle`, `active`, or `draining`). Results are bounded
+to the requested limit, up to 1,000. Expiry uses the database clock and remains independent of
+job leases and event emitters. [Worker health records](postgres-job-lifecycle.md#worker-health)

@@ -51,7 +51,7 @@ if __name__ == "__main__":
 | --- | --- |
 | `queues` | `["default"]`, in polling order |
 | `concurrency` | 10, positive |
-| `max_tasks` | `None` for continuous polling. Counts successes, terminal failures, and invalid messages rejected before execution. Requeued deliveries leave the count unchanged. Zero skips polling. |
+| `max_tasks` | `None` for continuous polling. Counts completed outcomes, cancellations settled by this worker, and invalid messages rejected before execution. Requeued deliveries leave the count unchanged. Zero skips polling. |
 | `heartbeat_interval` | 60 seconds, positive and finite |
 | `worker_id` | Generated identifier |
 | `serializer` | `MsgspecSerializer`. Use a compatible serializer on the producer. |
@@ -66,3 +66,8 @@ Use Ctrl+C for a foreground worker. In production, use a supervisor that restart
 For embedded workers, run `worker.start(handle_signals=False)` in the host event loop. On application shutdown, cancel and await the worker task so it can return a delivery claimed during shutdown, settle running tasks, and flush buffered events. Allow time for those operations before the supervisor kills the process. [Event-loop integration](event-loop-integration.md)
 
 Retries, visibility leases, and terminal failures depend on the backend. [Retry lifecycle](error-handling-architecture.md) · [Driver recovery](queue-drivers.md)
+
+Durable PostgreSQL and standalone Redis preview workers keep renewing live claims during drain
+until their deliveries settle. The execution timeout still controls the task separately. Loss of
+the lease stops fenced settlement and asks native asyncio work to stop. A durable PostgreSQL
+worker keeps reporting its draining state until its in-flight jobs settle. [Durable lifecycle](postgres-job-lifecycle.md#state-and-ownership)

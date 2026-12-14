@@ -6,6 +6,7 @@ import sys
 
 from asynctasq.core.postgres_results import TaskNotFoundError
 from asynctasq.drivers._postgres_jobs import PostgresJobSchemaError
+from asynctasq.drivers._redis_jobs import RedisDurableConfigError
 
 from .commands.migrate import MigrationError, run_migrate
 from .commands.publish import run_publish
@@ -55,7 +56,7 @@ def main() -> None:
     except MigrationError as e:
         logger.error(str(e))
         sys.exit(1)
-    except (PostgresJobSchemaError, TaskNotFoundError) as e:
+    except (PostgresJobSchemaError, RedisDurableConfigError, TaskNotFoundError) as e:
         print(e, file=sys.stderr)
         sys.exit(1)
     except Exception as e:
