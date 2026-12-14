@@ -96,7 +96,7 @@ jobs:
     needs: build
     permissions:
       contents: read
-    uses: $/.github/workflows/release-checks.yml
+    uses: ./.github/workflows/release-checks.yml
     with:
       distributions: dist
 
