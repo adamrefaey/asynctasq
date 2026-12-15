@@ -102,6 +102,8 @@ def verify_jobs(directory: Path, env: dict[str, str], backend: str) -> None:
     # A fresh reader can reopen the first result after the worker restart and shutdown.
     reopened = run_child(directory, env, *demo, "result", success_id)
     assert json.loads(reopened.stdout) == {"count": 3, "total": 10}
+    if backend == "postgres":
+        verify_postgres_history(directory, env, success_id)
     inspected = json.loads(run_child(directory, env, *inspect, failed_id).stdout)
     assert (inspected["status"], inspected["error_code"]) == ("failed", "execution_error")
     assert set(inspected) == {
@@ -133,6 +135,30 @@ def verify_worker_health(directory: Path, env: dict[str, str]) -> None:
         sleep(0.1)
 
 
+def verify_postgres_history(directory: Path, env: dict[str, str], task_id: str) -> None:
+    run_child(
+        directory,
+        env,
+        "-c",
+        """
+import asyncio
+import sys
+from asynctasq import PostgresResultClient
+
+async def main():
+    async with PostgresResultClient() as client:
+        first = await client.read_events(sys.argv[1], limit=1)
+        assert [event.kind for event in first.events] == ["submitted"]
+        resumed = await client.handle(sys.argv[1]).read_events(after=first.next_cursor)
+        assert [event.kind for event in resumed.events] == ["started", "succeeded"]
+        assert resumed.complete
+
+asyncio.run(main())
+""",
+        task_id,
+    )
+
+
 async def drop_postgres_fixture(dsn: str, table: str) -> None:
     import asyncpg
 
@@ -140,8 +166,10 @@ async def drop_postgres_fixture(dsn: str, table: str) -> None:
     try:
         schema = PostgresJobSchema(table, "task_queue", "dead_letter_queue")
         await connection.execute(
-            f'DROP TABLE IF EXISTS "{table}", "{schema.worker_table}"', timeout=10
+            f'DROP TABLE IF EXISTS "{schema.event_table}", "{table}", "{schema.worker_table}"',
+            timeout=10,
         )
+        await connection.execute(f'DROP FUNCTION IF EXISTS "{schema.event_function}"()', timeout=10)
     finally:
         await connection.close(timeout=10)
 

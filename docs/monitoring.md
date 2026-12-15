@@ -26,6 +26,36 @@ Pub/Sub delivers to connected subscribers. Each AsyncTasQ event loop buffers up 
 
 To publish elsewhere, implement the async `emit()` and `close()` methods of `EventEmitter`. Register the emitter with `init(event_emitters=[...])` in an application that has event emission enabled. [Environment settings](environment-variables.md#runtime-settings)
 
+## OpenTelemetry
+
+Install `asynctasq[telemetry]` and set `ASYNCTASQ_TELEMETRY_ENABLED=true`, or pass
+`Config(telemetry_enabled=True)`. Configure your application's OpenTelemetry tracer and meter
+providers with its SDK or agent. AsyncTasQ uses those providers for single-job `send` and
+`process` spans. Producers with task signing enabled include a W3C version 00 `traceparent`
+in the authenticated envelope. Each attempt creates a consumer span with a link to that trace.
+The worker validates the envelope before using tracing fields. It forwards only `traceparent`
+from the OpenTelemetry context.
+
+Use `get_task_context()` inside managed execution to read the task ID, queue, attempt number,
+and optional correlation ID. A task can supply `TaskConfig["correlation_id"]` with up to 128
+printable ASCII characters. New child submissions inherit an active attempt's correlation ID
+when they have none of their own. Use task signing to authenticate producer-supplied metadata.
+Correlation IDs and trace headers are excluded from keyed submission fingerprints. Thread tasks
+receive the active context through `asyncio.to_thread()`.
+The worker measures process-based attempts in the parent process. Their child processes own
+their own telemetry providers and execution context. [Messaging span conventions](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-spans/)
+
+| Metric | Meaning |
+| --- | --- |
+| `messaging.process.duration` | Seconds spent executing a managed attempt. |
+| `asynctasq.queue.wait.duration` | Seconds from eligibility to claim using the PostgreSQL or Redis durable store clock. |
+| `asynctasq.job.retries` | Execution retries successfully scheduled by the worker. |
+| `asynctasq.job.lease_losses` | Claims a durable worker abandoned after observing loss of ownership. |
+| `asynctasq.queue.oldest_ready.age` | Age in seconds of the oldest ready PostgreSQL job seen in a heartbeat sample of up to 64 configured queues. |
+
+Metric attributes use backend and operation names plus bounded error codes. Spans omit task
+inputs, results, queue names, and exception text. [Messaging metrics](https://opentelemetry.io/docs/specs/semconv/messaging/messaging-metrics/)
+
 ## Queue statistics
 
 ```python

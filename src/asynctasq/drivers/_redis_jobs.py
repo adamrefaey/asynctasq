@@ -20,6 +20,7 @@ from ._jobs import (
     JobSubmission,
     RecoveredJob,
     TaskCancellation,
+    TaskSubmissionConflictError,
 )
 
 if TYPE_CHECKING:
@@ -168,7 +169,9 @@ class RedisJobStore:
             job.payload,
         )
         if not answer:
-            raise ValueError("Idempotency key already used for a different job submission")
+            raise TaskSubmissionConflictError(
+                "Idempotency key already used for a different job submission"
+            )
         return UUID(answer[0].decode()), bool(answer[1])
 
     async def claim(self, queue: str) -> JobClaim | RecoveredJob | None:
@@ -200,6 +203,7 @@ class RedisJobStore:
             job["retry_strategy"],
             duration,
             sent + duration,
+            answer[2] / 1000,
         )
 
     async def lease(self, claim: JobClaim, *, renew: bool = False) -> JobLease | None:

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, datetime
 import logging
 from typing import TYPE_CHECKING
@@ -7,7 +8,7 @@ import uuid
 from asynctasq.config import Config
 from asynctasq.drivers._jobs import JobSubmission, durable_job_store
 from asynctasq.drivers.base_driver import BaseDriver
-from asynctasq.monitoring import EventRegistry, EventType, TaskEvent
+from asynctasq.monitoring import EventRegistry, EventType, TaskEvent, _load_telemetry
 from asynctasq.serializers import BaseSerializer
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
 from asynctasq.tasks.services.serializer import TaskSerializer
@@ -49,7 +50,9 @@ class Dispatcher:
         self._config = config
         self._owner_loop: asyncio.AbstractEventLoop | None = None
         self._owns_driver = False
-        self._task_serializer = TaskSerializer(self.serializer, config=config or Config.get())
+        settings = config or Config.get()
+        self._task_serializer = TaskSerializer(self.serializer, config=settings)
+        self._telemetry = _load_telemetry(settings.telemetry_enabled)
 
     def _attach(self, loop: asyncio.AbstractEventLoop, key: str | int | None) -> None:
         from asynctasq import _register_cleanup_hooks
@@ -140,29 +143,40 @@ class Dispatcher:
         if self._owner_loop is None:
             self._attach(loop, id(self) if self._owns_driver or self._driver_cache else None)
         driver_type = driver.__class__.__name__
-        store = durable_job_store(driver)
-        if store is not None:
-            stored_id, inserted = await self._submit_durable(
-                store, submission_id, task, target_queue, delay_seconds, idempotency_key
-            )
-            if not inserted:
-                if task._task_id == task_id:
-                    task._task_id = str(stored_id)
-                return str(stored_id)
-        else:
-            if idempotency_key is not None:
-                raise ValueError(
-                    "Submission keys require a durable table or Redis durable namespace"
+        with (
+            self._telemetry.send(driver) if self._telemetry is not None else nullcontext()
+        ) as traceparent:
+            store = durable_job_store(driver)
+            if store is not None:
+                stored_id, inserted = await self._submit_durable(
+                    store,
+                    submission_id,
+                    task,
+                    target_queue,
+                    delay_seconds,
+                    idempotency_key,
+                    traceparent=traceparent,
                 )
-            config = self._config or Config.get()
-            await driver.enqueue(
-                target_queue,
-                self._task_serializer.serialize(task, queue_name=target_queue),
-                delay_seconds,
-                task._current_attempt,
-                task.config.get("visibility_timeout", 3600),
-                task.config.get("max_attempts", config.task_defaults.max_attempts),
-            )
+                if not inserted:
+                    if task._task_id == task_id:
+                        task._task_id = str(stored_id)
+                    return str(stored_id)
+            else:
+                if idempotency_key is not None:
+                    raise ValueError(
+                        "Submission keys require a durable table or Redis durable namespace"
+                    )
+                config = self._config or Config.get()
+                await driver.enqueue(
+                    target_queue,
+                    self._task_serializer.serialize(
+                        task, queue_name=target_queue, traceparent=traceparent
+                    ),
+                    delay_seconds,
+                    task._current_attempt,
+                    task.config.get("visibility_timeout", 3600),
+                    task.config.get("max_attempts", config.task_defaults.max_attempts),
+                )
 
         if not EventRegistry._disabled:
             EventRegistry.emit_nowait(
@@ -193,6 +207,8 @@ class Dispatcher:
         queue: str,
         delay: int,
         idempotency_key: str | None,
+        *,
+        traceparent: str | None = None,
     ) -> tuple[uuid.UUID, bool]:
         if idempotency_key is not None and (
             not idempotency_key.isprintable() or len(idempotency_key.encode()) > 256
@@ -220,6 +236,7 @@ class Dispatcher:
                 "retry_strategy": strategy,
             },
             keyed=idempotency_key is not None,
+            traceparent=traceparent,
         )
         return await store.submit(
             JobSubmission(

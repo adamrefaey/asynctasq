@@ -107,7 +107,7 @@ for _, id in ipairs(ids) do
             job.cancellable, job.cancel_requested = nil, nil
             local packed = save(id, job)
             redis.call('ZADD', ready, job.deadline, id)
-            return {packed, redis.call('HGET', records, 'p:' .. id) or ''}
+            return {packed, redis.call('HGET', records, 'p:' .. id) or '', now - due}
         end
     end
 end

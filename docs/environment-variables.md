@@ -10,6 +10,7 @@ All names below begin with `ASYNCTASQ_`. The [packaged template](../src/asynctas
 | --- | --- | --- |
 | `ASYNCTASQ_DRIVER` | `redis` | Select `redis`, `postgres`, `mysql`, `rabbitmq`, or `sqs`. |
 | `ASYNCTASQ_TASK_MODULES` | `[]` | JSON array of importable module names, for example `["myapp.tasks", "myapp.models"]`. The worker imports them at startup. |
+| `ASYNCTASQ_TELEMETRY_ENABLED` | `false` | Enable the optional OpenTelemetry instrumentation with the application's providers. [Telemetry setup](monitoring.md#opentelemetry) |
 
 ### Task message settings
 

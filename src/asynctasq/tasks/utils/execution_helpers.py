@@ -47,8 +47,7 @@ async def execute_in_thread(sync_callable: Callable[[], Any]) -> Any:
     - NOT suitable for CPU-intensive work (use execute_in_process_sync instead)
     - The callable must be thread-safe if it accesses shared state
     """
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, sync_callable)
+    return await asyncio.to_thread(sync_callable)
 
 
 def _sync_process_task_worker(

@@ -166,7 +166,11 @@ async def backend(request: pytest.FixtureRequest) -> AsyncIterator[_Backend]:
         if isinstance(store, PostgresJobStore):
             conn = await asyncpg.connect(config.postgres.dsn)
             try:
-                await conn.execute(f"DROP TABLE IF EXISTS {namespace}, {store.schema.worker_table}")
+                schema = store.schema
+                await conn.execute(
+                    f"DROP TABLE IF EXISTS {schema.event_table}, {namespace}, {schema.worker_table}"
+                )
+                await conn.execute(f"DROP FUNCTION IF EXISTS {schema.event_function}()")
             finally:
                 await conn.close()
         elif store._driver.client is not None:

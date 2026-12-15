@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 from asynctasq.config import DEFAULT_MAX_TASK_PAYLOAD_BYTES
 from asynctasq.serializers.base_serializer import BaseSerializer, InvalidTaskPayload
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
+from asynctasq.tasks.context import _correlation_id, _traceparent, get_task_context
 from asynctasq.tasks.core.base_task import RESERVED_NAMES, BaseTask
 from asynctasq.tasks.services.function_resolver import loaded_module_member, wire_module_name
 from asynctasq.tasks.services.task_info_converter import TaskInfoConverter
@@ -27,6 +28,9 @@ if TYPE_CHECKING:
 _SIGNATURE_PREFIX = b"ASYNCTASQ\x00\x01"
 _SIGNATURE_END = len(_SIGNATURE_PREFIX) + 32
 _CONFIG_FIELDS = ("max_attempts", "retry_delay", "timeout", "visibility_timeout")
+_VOLATILE_FIELDS = frozenset(
+    {"task_id", "current_attempt", "dispatched_at", "correlation_id", "traceparent"}
+)
 _FUNCTION_RESERVED_NAMES = RESERVED_NAMES | {"func", "args", "kwargs", "use_process"}
 
 
@@ -57,11 +61,15 @@ class TaskSerializer:
         codec._max_payload_bytes = maxsize
         return codec
 
-    def serialize(self, task: BaseTask, *, queue_name: str | None = None) -> bytes:
+    def serialize(
+        self, task: BaseTask, *, queue_name: str | None = None, traceparent: str | None = None
+    ) -> bytes:
         """Serialize a task and apply its configured signature and size limit."""
-        return self._seal(self.serializer.serialize(self._envelope(task, queue_name)))
+        return self._seal(self.serializer.serialize(self._envelope(task, queue_name, traceparent)))
 
-    def _envelope(self, task: BaseTask, queue_name: str | None) -> dict[str, Any]:
+    def _envelope(
+        self, task: BaseTask, queue_name: str | None, traceparent: str | None = None
+    ) -> dict[str, Any]:
         config = task.config
         dispatched_at = task._dispatched_at
         metadata: dict[str, Any] = {
@@ -74,6 +82,13 @@ class TaskSerializer:
             "timeout": config.get("timeout"),
             "visibility_timeout": config.get("visibility_timeout"),
         }
+        correlation = config.get("correlation_id")
+        if correlation is None and task.current_attempt == 0 and (parent := get_task_context()):
+            correlation = parent.correlation_id
+        if (correlation := _correlation_id(correlation)) is not None:
+            metadata["correlation_id"] = correlation
+        if self._signer is not None and (trace := _traceparent(traceparent or task._traceparent)):
+            metadata["traceparent"] = trace
 
         params: dict[str, Any]
         if is_function_task_instance(task):
@@ -113,8 +128,9 @@ class TaskSerializer:
         execution_options: dict[str, Any],
         *,
         keyed: bool,
+        traceparent: str | None = None,
     ) -> tuple[bytes, str, bytes | None]:
-        envelope = self._envelope(task, queue_name)
+        envelope = self._envelope(task, queue_name, traceparent)
         serializer = self.serializer
         metadata = envelope["metadata"]
         metadata["current_attempt"] = 0
@@ -128,9 +144,7 @@ class TaskSerializer:
             return payload, task_name, None
 
         stable_metadata = {
-            key: value
-            for key, value in metadata.items()
-            if key not in ("task_id", "current_attempt", "dispatched_at")
+            key: value for key, value in metadata.items() if key not in _VOLATILE_FIELDS
         }
         stable_metadata.update(execution_options)
         if type(serializer) is MsgspecSerializer:
@@ -250,6 +264,8 @@ class TaskSerializer:
             raise InvalidTaskPayload("Invalid queue in task metadata")
         if queue_name or queue:
             config_overrides["queue"] = queue_name or queue
+        if (correlation := _correlation_id(metadata.get("correlation_id"))) is not None:
+            config_overrides["correlation_id"] = correlation
         try:
             task_class = loaded_module_member(module_name, class_name)
         except (ImportError, AttributeError) as exc:
@@ -305,6 +321,8 @@ class TaskSerializer:
 
         task._task_id = task_id
         task._current_attempt = current_attempt
+        if self._signer is not None:
+            task._traceparent = _traceparent(metadata.get("traceparent"))
 
         # Parse dispatched_at
         dispatched_at_str = metadata.get("dispatched_at")

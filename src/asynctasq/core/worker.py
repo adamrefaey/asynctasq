@@ -26,11 +26,12 @@ from asynctasq.drivers._jobs import (
 from asynctasq.drivers._postgres_jobs import postgres_job_store
 from asynctasq.drivers.base_driver import BaseDriver
 from asynctasq.drivers.retry_utils import calculate_retry_delay
-from asynctasq.monitoring import EventRegistry, EventType, TaskEvent, WorkerEvent
+from asynctasq.monitoring import EventRegistry, EventType, TaskEvent, WorkerEvent, _load_telemetry
 from asynctasq.serializers import BaseSerializer
 from asynctasq.serializers.base_serializer import InvalidTaskPayload
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
 from asynctasq.tasks import BaseTask
+from asynctasq.tasks.context import TaskContext, _bind_attempt, _correlation_id
 from asynctasq.tasks.services.executor import TaskExecutor
 from asynctasq.tasks.services.serializer import TaskSerializer
 
@@ -117,6 +118,7 @@ class Worker:
         self._config = config if config is not None else Config.get()
         self._task_serializer = TaskSerializer(self.serializer, config=self._config)
         self._task_executor = TaskExecutor(config=self._config)
+        self._telemetry = _load_telemetry(self._config.telemetry_enabled)
 
     def _display_startup_banner(self) -> None:
         """Display a beautiful startup banner with worker configuration."""
@@ -325,6 +327,16 @@ class Worker:
                 )
             except Exception:
                 logger.warning("Could not record heartbeat for worker %s", self.worker_id)
+            else:
+                if self._telemetry is not None:
+                    try:
+                        async with asyncio.timeout(min(self.heartbeat_interval, 1.0)):
+                            age = await store.oldest_ready_age(self.queues)
+                        self._telemetry.oldest_ready(self.queue_driver, age)
+                    except Exception:
+                        logger.debug(
+                            "Could not sample oldest ready job for worker %s", self.worker_id
+                        )
             EventRegistry.emit_nowait(self._heartbeat_event())
             await asyncio.sleep(self.heartbeat_interval)
 
@@ -416,6 +428,46 @@ class Worker:
                 return (task_data, queue_name)
         return None
 
+    async def _run_attempt(
+        self,
+        task: BaseTask,
+        queue: str,
+        claim: JobClaim | None = None,
+        lease: ActiveJobLease | None = None,
+    ) -> Any:
+        assert task._task_id is not None
+        context = TaskContext(
+            task._task_id,
+            queue,
+            task.current_attempt,
+            _correlation_id(task.config.get("correlation_id")),
+        )
+        store = self._postgres_jobs
+        writer: Callable[[int], Awaitable[bool]] | None = None
+        if store is not None and claim is not None and lease is not None:
+
+            async def write_progress(percent: int) -> bool:
+                return lease.live() and await store.report_progress(claim, percent)
+
+            writer = write_progress
+
+        with _bind_attempt(context, writer):
+            telemetry = self._telemetry
+            if telemetry is None:
+                return await self._task_executor.execute(task)
+            with telemetry.process(
+                self.queue_driver,
+                task._traceparent,
+                claim.ready_wait if claim is not None else None,
+            ):
+                return await self._task_executor.execute(task)
+
+    def _lease_live(self, lease: ActiveJobLease) -> bool:
+        live = lease.live()
+        if not live and self._telemetry is not None:
+            self._telemetry.lease_lost(self.queue_driver)
+        return live
+
     async def _process_task(self, task_data: bytes | JobClaim, queue_name: str) -> None:
         """Deserialize, execute, and settle one queue delivery."""
         if isinstance(task_data, JobClaim):
@@ -442,7 +494,7 @@ class Worker:
         self._emit_task_started(task, queue_name)
 
         try:
-            await self._task_executor.execute(task)
+            await self._run_attempt(task, queue_name)
         except TimeoutError:
             logger.error("Task %s timed out", task._task_id)
             await self._handle_task_failure(
@@ -517,11 +569,11 @@ class Worker:
             await store.reschedule(claim, max(1, claim.retry_delay), before_start=True)
             return
 
-        if not lease.live():
+        if not self._lease_live(lease):
             return
         cancellable = self._task_executor.supports_cancellation(task)
         attempt = await store.start(claim, cancellable=cancellable)
-        if attempt is None or not lease.live():
+        if not self._lease_live(lease) or attempt is None:
             return
         task._current_attempt = attempt
         task.config["max_attempts"] = claim.max_attempts
@@ -535,13 +587,13 @@ class Worker:
                 async with interrupt:
                     lease.track(interrupt)
                     try:
-                        value = await self._task_executor.execute(task)
+                        value = await self._run_attempt(task, claim.queue, claim, lease)
                     finally:
                         lease.track(None)
             else:
-                value = await self._task_executor.execute(task)
+                value = await self._run_attempt(task, claim.queue, claim)
         except Exception as error:
-            if not lease.live():
+            if not self._lease_live(lease):
                 return
             if interrupt is not None and interrupt.expired():
                 if await store.finish(claim) == "cancelled":
@@ -550,7 +602,7 @@ class Worker:
                 await self._handle_durable_execution_failure(claim, task, error)
             return
 
-        if not lease.live():
+        if not self._lease_live(lease):
             return
         try:
             result = self.serializer.serialize({"result": value})
@@ -602,6 +654,8 @@ class Worker:
             if outcome == "cancelled":
                 self._record_task_cancel(task, claim.queue)
             elif outcome == "queued":
+                if self._telemetry is not None:
+                    self._telemetry.retried(self.queue_driver)
                 EventRegistry.emit_nowait(
                     TaskEvent(
                         event_type=EventType.TASK_REENQUEUED,
@@ -732,6 +786,8 @@ class Worker:
                     await self._nack(queue_name, task_data)
                     return
 
+                if self._telemetry is not None:
+                    self._telemetry.retried(self.queue_driver)
                 logger.info("Re-enqueued task %s", task_id)
                 EventRegistry.emit_nowait(
                     TaskEvent(

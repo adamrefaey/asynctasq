@@ -1,5 +1,8 @@
 # Framework integrations
 
+The [FastAPI progress example](examples/fastapi-progress.md) uses durable PostgreSQL jobs with
+tenant authorization, cancellation, and resumable server-sent events.
+
 ## FastAPI integration
 
 Install the FastAPI and broker extras plus an ASGI server. This example uses Redis and the `greet` task from the [README quick start](../README.md#quick-start).

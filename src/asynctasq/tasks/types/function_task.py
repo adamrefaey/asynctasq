@@ -165,12 +165,11 @@ class FunctionTask(BaseTask):
 
     async def _execute_sync(self) -> Any:
         """Execute sync function via thread pool or process pool."""
-        loop = asyncio.get_running_loop()
         partial_func = functools.partial(self.func, *self.args, **self.kwargs)
 
         if self._use_process:
             return await self._execute_sync_process(self._registered_process_call() or partial_func)
-        return await self._execute_sync_thread(partial_func, loop)
+        return await asyncio.to_thread(partial_func)
 
     def _registered_process_call(self) -> Callable[[], Any] | None:
         if not getattr(self.func, "_is_task", False):
@@ -182,12 +181,6 @@ class FunctionTask(BaseTask):
             self.args,
             self.kwargs,
         )
-
-    async def _execute_sync_thread(
-        self, func: Callable[[], Any], loop: asyncio.AbstractEventLoop
-    ) -> Any:
-        """Execute sync function via ThreadPoolExecutor (I/O-bound path)."""
-        return await loop.run_in_executor(None, func)
 
     async def _execute_sync_process(self, func: Callable[[], Any]) -> Any:
         """Execute sync function via ProcessPoolExecutor (CPU-bound path)."""

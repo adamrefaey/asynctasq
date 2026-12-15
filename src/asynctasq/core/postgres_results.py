@@ -12,7 +12,7 @@ from uuid import UUID
 
 from asynctasq.config import Config
 from asynctasq.drivers._jobs import TaskCancellation, durable_job_store
-from asynctasq.drivers._postgres_jobs import PostgresJobSchemaError
+from asynctasq.drivers._postgres_jobs import PostgresJobSchemaError, PostgresJobStore
 from asynctasq.drivers._redis_jobs import RedisDurableConfigError
 from asynctasq.serializers.msgspec_serializer import MsgspecSerializer
 
@@ -32,6 +32,56 @@ class TaskStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+class JobEventKind(StrEnum):
+    """Redacted lifecycle and progress records in a durable job history."""
+
+    SUBMITTED = "submitted"
+    STARTED = "started"
+    RETRY_SCHEDULED = "retry_scheduled"
+    LEASE_LOST = "lease_lost"
+    CANCEL_REQUESTED = "cancel_requested"
+    PROGRESS = "progress"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
+@dataclass(frozen=True, slots=True)
+class JobEvent:
+    """A job-scoped cursor and bounded public event fields."""
+
+    cursor: int
+    kind: JobEventKind
+    attempt: int
+    recorded_at: datetime
+    percent: int | None = None
+    failure_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JobEventPage:
+    """A snapshot of a job and its next page of retained history."""
+
+    events: tuple[JobEvent, ...]
+    status: TaskStatus
+    next_cursor: int
+    oldest_cursor: int | None
+    has_more: bool
+
+    @property
+    def complete(self) -> bool:
+        """Whether the job is terminal and this page reaches the end of its history."""
+        return not self.has_more and self.status not in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+
+
+class JobEventCursorExpiredError(ValueError):
+    """Some events after the requested cursor have been pruned."""
+
+    def __init__(self, oldest_cursor: int) -> None:
+        self.oldest_cursor = oldest_cursor
+        super().__init__(f"The event cursor has expired. Oldest retained event is {oldest_cursor}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +150,10 @@ class TaskHandle:
     async def cancel(self) -> TaskCancellation:
         """Cancel a queued job or request cooperative cancellation of a running job."""
         return await self._client.cancel(self.id)
+
+    async def read_events(self, *, after: int = 0, limit: int = 100) -> JobEventPage:
+        """Read retained PostgreSQL events after this job's cursor."""
+        return await self._client._read_events(self.id, after, limit)
 
 
 def _task_uuid(task_id: str) -> UUID:
@@ -213,6 +267,44 @@ class _DurableResultClient:
             raise TaskNotFoundError(f"Unknown durable task ID {job_id}")
         return outcome
 
+    async def _read_events(self, task_id: str, after: int, limit: int) -> JobEventPage:
+        self._check_loop()
+        store = self._store
+        if not isinstance(store, PostgresJobStore):
+            raise NotImplementedError("Job event history requires durable PostgreSQL")
+        if type(after) is not int or not 0 <= after < 2**63:
+            raise ValueError("The event cursor must be a nonnegative 64-bit integer")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("The event page size must be between 1 and 100")
+        job_id = _task_uuid(task_id)
+        rows = await store.history(job_id, after, limit)
+        if not rows:
+            raise TaskNotFoundError(f"Unknown durable task ID {job_id}")
+
+        first = rows[0]
+        oldest = first["oldest"]
+        latest = first["latest"] or 0
+        if after and oldest is not None and after < oldest - 1:
+            raise JobEventCursorExpiredError(oldest)
+        if after > latest:
+            raise ValueError("The event cursor is ahead of this job's history")
+        events = tuple(
+            JobEvent(
+                row["cursor"],
+                JobEventKind(row["kind"]),
+                row["attempt"],
+                row["recorded_at"],
+                row["percent"],
+                row["failure_code"],
+            )
+            for row in rows
+            if row["cursor"] is not None
+        )
+        next_cursor = events[-1].cursor if events else after
+        return JobEventPage(
+            events, TaskStatus(first["status"]), next_cursor, oldest, next_cursor < latest
+        )
+
     async def _result(self, task_id: str, timeout: float | None) -> Any:
         if timeout is not None and (not isfinite(timeout) or timeout < 0):
             raise ValueError("The result timeout must be nonnegative and finite")
@@ -263,6 +355,10 @@ class PostgresResultClient(_DurableResultClient):
     """
 
     _driver_name = "postgres"
+
+    async def read_events(self, task_id: str, *, after: int = 0, limit: int = 100) -> JobEventPage:
+        """Read a bounded event page. Zero starts at the oldest retained record."""
+        return await self._read_events(task_id, after, limit)
 
 
 class RedisResultClient(_DurableResultClient):

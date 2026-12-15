@@ -32,6 +32,10 @@ from asynctasq.config import (
 from asynctasq.core.dispatcher import Dispatcher, cleanup
 from asynctasq.core.driver_factory import DriverFactory
 from asynctasq.core.postgres_results import (
+    JobEvent,
+    JobEventCursorExpiredError,
+    JobEventKind,
+    JobEventPage,
     PostgresResultClient,
     RedisResultClient,
     TaskCancelledError,
@@ -44,7 +48,7 @@ from asynctasq.core.postgres_results import (
     TaskStatus,
 )
 from asynctasq.core.worker import Worker
-from asynctasq.drivers._jobs import TaskCancellation
+from asynctasq.drivers._jobs import TaskCancellation, TaskSubmissionConflictError
 
 # Integrations
 from asynctasq.integrations.fastapi import AsyncTasQIntegration
@@ -98,6 +102,7 @@ from asynctasq.tasks import (
     TaskSerializer,
     task,
 )
+from asynctasq.tasks.context import TaskContext, get_task_context, report_progress
 
 # Utils
 from asynctasq.utils.console import Console, Panel, Syntax, Table, console, print
@@ -208,6 +213,11 @@ __all__ = [
     "TaskCancelledError",
     "TaskResultTimeoutError",
     "TaskResultDecodeError",
+    "TaskSubmissionConflictError",
+    "JobEvent",
+    "JobEventKind",
+    "JobEventPage",
+    "JobEventCursorExpiredError",
     # Task Types
     "AsyncTask",
     "SyncTask",
@@ -219,6 +229,9 @@ __all__ = [
     "TaskFunction",
     # Task Configuration and Services
     "TaskConfig",
+    "TaskContext",
+    "get_task_context",
+    "report_progress",
     "TaskExecutor",
     "TaskSerializer",
     "TaskRepository",

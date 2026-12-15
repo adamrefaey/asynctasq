@@ -132,6 +132,44 @@ outcome. A missing ID raises `TaskNotFoundError`. Cancellation is cooperative an
 already ran can persist. A coroutine that catches cancellation and returns still settles as
 cancelled when its request won the row lock.
 
+## Replay job history
+
+PostgreSQL records submission, attempt start, retry, lease loss on reclaim, cancellation
+requests, and terminal outcomes in the transaction that writes the job state. An attempt
+can publish a percentage with `await report_progress(percentage)`. Use integers from 0 to 100.
+Report progress from managed native asyncio tasks. Each progress write checks the running
+claim and the database clock. The call returns `False` if ownership or cancellation prevents
+the update. Repeating the current percentage for a live attempt succeeds without writing a new
+job version or event.
+
+```python
+from asynctasq import JobEventCursorExpiredError, PostgresResultClient
+
+
+async def read_progress(task_id: str, last_cursor: int = 0) -> None:
+    async with PostgresResultClient() as client:
+        try:
+            page = await client.handle(task_id).read_events(after=last_cursor)
+        except JobEventCursorExpiredError as error:
+            print(f"History now starts at event {error.oldest_cursor}")
+            return
+        for event in page.events:
+            print(event.cursor, event.kind, event.attempt, event.percent)
+        print(page.next_cursor)
+```
+
+Cursors increase in commit order within a job. Use `page.next_cursor` only after consuming the
+page. `has_more` indicates another page is available and `complete` indicates the job is terminal
+and its history has been read. A read accepts up to 100 events. A zero cursor starts at the
+oldest retained event. A positive cursor that would skip a pruned event raises
+`JobEventCursorExpiredError`. A cursor ahead of the job's history raises `ValueError`.
+
+The database retains at most 128 events per job and removes them with the job during pruning.
+Event bodies have fixed fields for the cursor, kind, attempt, timestamp, progress percentage,
+and failure code. Migrated jobs begin recording history with their first transition after
+the upgrade. Their existing results remain available. Readers can poll in bounded pages
+without keeping a database connection checked out. [Reconnect from FastAPI](examples/fastapi-progress.md)
+
 ## Worker health
 
 Durable workers write a separate health record per worker session. It includes their queue
@@ -144,7 +182,8 @@ ownership and settlement independent. [Monitoring](monitoring.md#durable-postgre
 
 Scope an optional submission key to the application, queue, and stable task name. Store its
 association and input fingerprint in the submission transaction. An equivalent request returns the
-existing task ID, including after a lost submit response. Conflicting reuse returns a conflict.
+existing task ID, including after a lost submit response. Conflicting reuse raises
+`TaskSubmissionConflictError`, a `ValueError`.
 Compare effective inputs and execution options, excluding generated IDs and bookkeeping timestamps.
 Use a database uniqueness constraint to arbitrate concurrent submissions. After a conflicting insert,
 read the winning record with a fresh statement under `READ COMMITTED` before returning it.
@@ -160,21 +199,39 @@ returns `None`.
 
 1. Pause durable intake and let older durable workers finish their active attempts before
    applying the versioned migration. Earlier durable tables upgrade in place and retain queued
-   jobs, outcomes, and submission keys. Use `migrate --dry-run` to preview the job and worker
-   tables and the replacement retention indexes. A durable worker verifies the version before
+   jobs, outcomes, and submission keys. The v2.3 migration adds history without scanning rows
+   for the new progress constraint. Use `migrate --dry-run` to preview the job and worker
+   tables, history triggers, and indexes. A durable worker verifies the version before
    polling.
-2. Start v2.2-compatible workers and readers before resuming durable intake. Give the worker role
+2. Start v2.3-compatible workers and readers before resuming durable intake. Give the worker role
    `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the worker health table. Grant observer roles
    `SELECT` there and include `cancel_requested` when granting column-level job inspection.
+   History readers need `SELECT` on the history table and access to the job's ID and status.
+   Producers need `INSERT` on the history table. Worker and cancellation roles need `SELECT`, `INSERT`,
+   and `DELETE` there to record transitions and enforce retention. The migration plan lists the names
+   of the generated tables.
    Queue-only deployments can keep using their separate tables with the existing signing settings.
 3. To roll back, stop durable intake and leave compatible workers available to drain outstanding
-   durable jobs. Keep v2.2 readers available for retained results. Route rollback traffic to the
+   durable jobs. Keep v2.3 readers available for retained results and history. Route rollback traffic to the
    separate queue-only tables as needed.
 
 The [durable integration tests](../tests/integration/drivers/test_postgres_durable_jobs_integration.py)
 exercise competing claims, worker exits before and after start, lost commit responses,
 schema upgrades, and bounded retention. The [ownership and cancellation suite](../tests/integration/drivers/test_durable_job_controls.py)
 exercises renewal, cancellation races, and worker expiry against real services.
+
+## v2.3 candidate upgrade verification
+
+The installed 2.3.0 wheel migrated a populated PostgreSQL table created by the published 2.2.0
+wheel. Running the migration again preserved the existing result and submission keys. The new
+worker executed queued jobs, a delayed job, and a pending retry after their schedules became due.
+Both wheels read signed and unsigned task envelopes produced by the other version.
+
+PostgreSQL 14.25 and 19.0 passed the installed-wheel result and history checks. Separate producer,
+worker, and observer roles exercised history writes, bounded retention, and metadata-only reads.
+The FastAPI example used the installed wheel and passed an HTTP disconnect and replay with a
+separate worker.
+[FastAPI example](examples/fastapi-progress.md) · [Installed-wheel checks](../tests/infrastructure/README.md)
 
 ## v2.2 candidate upgrade verification
 

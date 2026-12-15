@@ -54,8 +54,8 @@ class TaskConfig(TypedDict, total=False):
     driver : DriverType | BaseDriver | None, optional
         Optional driver override for routing this task to a specific backend (default: None)
     correlation_id : str | None, optional
-        Optional local correlation value (default: None). Pass a task argument
-        to carry a correlation ID to the worker.
+        Optional correlation ID of up to 128 printable ASCII characters.
+        Tasks dispatched within an attempt inherit its ID unless they supply their own.
 
     Notes
     -----

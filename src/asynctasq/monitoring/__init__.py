@@ -29,10 +29,26 @@ Example:
     ...     ))
 """
 
+from typing import TYPE_CHECKING
+
 from .emitters import EventEmitter, LoggingEventEmitter, RedisEventEmitter
 from .monitoring import MonitoringService
 from .registry import EventRegistry
 from .types import EventType, TaskEvent, WorkerEvent
+
+if TYPE_CHECKING:
+    from ._opentelemetry import MessagingTelemetry
+
+
+def _load_telemetry(enabled: bool) -> "MessagingTelemetry | None":
+    if not enabled:
+        return None
+    try:
+        from ._opentelemetry import MessagingTelemetry
+    except ImportError as error:
+        raise RuntimeError("Install asynctasq[telemetry] to enable OpenTelemetry") from error
+    return MessagingTelemetry()
+
 
 __all__ = [
     "EventEmitter",

@@ -18,6 +18,7 @@ from ._jobs import (
 from ._jobs import (
     JobLease,
     TaskCancellation,
+    TaskSubmissionConflictError,
 )
 from ._jobs import (
     JobSubmission as PostgresJobSubmission,
@@ -128,6 +129,75 @@ class PostgresJobStore:
             task_id,
             MAX_RESULT_BYTES,
         )
+
+    async def history(self, task_id: UUID, after: int, limit: int) -> list[Record]:
+        async with asyncio.timeout(_WORKER_IO_TIMEOUT):
+            pool, table = await self.ready()
+            events = self.schema.events_relation(table)
+            return await pool.fetch(
+                f"""
+                SELECT job.status,
+                       (SELECT cursor FROM {events} WHERE task_id = $1
+                           ORDER BY cursor LIMIT 1) AS oldest,
+                       (SELECT cursor FROM {events} WHERE task_id = $1
+                           ORDER BY cursor DESC LIMIT 1) AS latest,
+                       page.cursor, page.kind, page.attempt, page.recorded_at, page.percent,
+                       page.failure_code
+                FROM {table} AS job
+                LEFT JOIN LATERAL (
+                    SELECT cursor, kind, attempt, recorded_at, percent, failure_code
+                    FROM {events} WHERE task_id = $1 AND cursor > $2
+                    ORDER BY cursor LIMIT $3
+                ) AS page ON TRUE
+                WHERE job.task_id = $1
+                ORDER BY page.cursor
+                """,
+                task_id,
+                after,
+                limit,
+            )
+
+    async def report_progress(self, claim: PostgresJobClaim, percent: int) -> bool:
+        async with asyncio.timeout(_WORKER_IO_TIMEOUT):
+            pool, table = await self.ready()
+            return await pool.fetchval(
+                f"""
+                WITH owned AS MATERIALIZED (
+                    SELECT task_id, locked_until, progress_percent FROM {table}
+                    WHERE task_id = $1 AND claim_token = $2 AND status = 'running'
+                      AND NOT cancel_requested
+                    FOR UPDATE
+                ), live AS MATERIALIZED (
+                    SELECT task_id, progress_percent FROM owned
+                    WHERE locked_until > clock_timestamp()
+                ), written AS (
+                    UPDATE {table} AS job SET progress_percent = $3 FROM live
+                    WHERE job.task_id = live.task_id AND live.progress_percent IS DISTINCT FROM $3
+                )
+                SELECT EXISTS (SELECT 1 FROM live)
+                """,
+                claim.task_id,
+                claim.token,
+                percent,
+            )
+
+    async def oldest_ready_age(self, queues: list[str]) -> float:
+        """Sample the first ready row for each of up to 64 configured queues."""
+        async with asyncio.timeout(_WORKER_IO_TIMEOUT):
+            pool, table = await self.ready()
+            return await pool.fetchval(
+                f"""
+                SELECT COALESCE(EXTRACT(EPOCH FROM statement_timestamp() - min(first.ready_at)), 0)::float8
+                FROM unnest($1::text[]) AS queues(name)
+                CROSS JOIN LATERAL (
+                    SELECT {READY_AT} AS ready_at FROM {table}
+                    WHERE queue_name = queues.name AND status IN ('queued', 'running')
+                      AND {READY_AT} <= statement_timestamp()
+                    ORDER BY {READY_AT}, created_at, task_id LIMIT 1
+                ) AS first
+                """,
+                queues[:64],
+            )
 
     async def queue_stats(self, queue: str) -> dict[str, Any]:
         async with asyncio.timeout(_WORKER_IO_TIMEOUT):
@@ -242,7 +312,9 @@ class PostgresJobStore:
                     # Retention may delete the conflicting row between the insert and the read.
                     continue
                 if existing["fingerprint"] != job.fingerprint:
-                    raise ValueError("Idempotency key already used for a different job submission")
+                    raise TaskSubmissionConflictError(
+                        "Idempotency key already used for a different job submission"
+                    )
                 return existing["task_id"], False
 
         raise RuntimeError(
@@ -283,7 +355,8 @@ class PostgresJobStore:
                 row = await pool.fetchrow(
                     f"""
                 WITH candidate AS (
-                    SELECT task_id, current_attempt >= max_attempts AS exhausted, cancel_requested
+                    SELECT task_id, current_attempt >= max_attempts AS exhausted, cancel_requested,
+                           {READY_AT} AS ready_at
                     FROM {table}
                     WHERE queue_name = $1 AND status IN ('queued', 'running')
                       AND {READY_AT} <= statement_timestamp()
@@ -309,7 +382,8 @@ class PostgresJobStore:
                           CASE WHEN job.status = 'queued' THEN job.payload END AS payload,
                           job.max_attempts, job.retry_delay_seconds, job.retry_strategy,
                           job.status, job.visibility_timeout_seconds,
-                          EXTRACT(EPOCH FROM job.locked_until - clock_timestamp())::float8 AS remaining
+                          EXTRACT(EPOCH FROM job.locked_until - clock_timestamp())::float8 AS remaining,
+                          EXTRACT(EPOCH FROM clock_timestamp() - candidate.ready_at)::float8 AS ready_wait
                 """,
                     queue,
                     token,
@@ -338,6 +412,7 @@ class PostgresJobStore:
             row["retry_strategy"],
             row["visibility_timeout_seconds"],
             sent + row["remaining"],
+            row["ready_wait"],
         )
 
     async def lease(self, claim: PostgresJobClaim, *, renew: bool = False) -> JobLease | None:
@@ -427,7 +502,8 @@ class PostgresJobStore:
         return await self._write(
             claim,
             "queued",
-            "status = 'running', current_attempt = current_attempt + 1, cancellable = $5",
+            "status = 'running', current_attempt = current_attempt + 1, "
+            "cancellable = $5, progress_percent = NULL",
             cancellable,
             confirm_running=True,
         )

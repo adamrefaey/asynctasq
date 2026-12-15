@@ -484,6 +484,48 @@ async def test_signed_task_is_authenticated_for_execution_and_inspection() -> No
         assert (await serializer.to_task_info(payload, queue, "pending")).id == "unknown"
 
 
+@mark.asyncio
+async def test_signed_context_round_trips_without_changing_submission_identity() -> None:
+    serializer = TaskSerializer(config=Config(task_signing_key=SecretStr("15" * 32)))
+    task = SimpleAsyncTask("hello")
+    task._task_id = "signed-context"
+    legacy, _, original = serializer._durable_message(task, "inbound", {}, keyed=True)
+    traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+    task.config["correlation_id"] = "request-1"
+    raw, _, fingerprint = serializer._durable_message(
+        task, "inbound", {}, keyed=True, traceparent=traceparent
+    )
+    assert fingerprint == original
+    old = await serializer.deserialize(legacy, queue_name="inbound")
+    restored = await serializer.deserialize(raw, queue_name="inbound")
+    assert old._traceparent is None and old.config.get("correlation_id") is None
+    assert restored.config.get("correlation_id") == "request-1"
+    assert restored._traceparent == traceparent
+    retry = await serializer.deserialize(serializer.serialize(restored, queue_name="inbound"))
+    assert retry.config.get("correlation_id") == "request-1"
+    assert retry._traceparent == traceparent
+    with raises(InvalidTaskPayload, match="signature"):
+        await serializer.deserialize(raw.replace(b"request-1", b"request-2"), queue_name="inbound")
+
+
+@mark.asyncio
+async def test_wire_context_is_bounded_and_unsigned_trace_context_is_ignored() -> None:
+    unsigned = TaskSerializer()
+    task = SimpleAsyncTask("hello")
+    payload = msgpack.decode(unsigned.serialize(task))
+    traceparent = "00-11111111111111111111111111111111-2222222222222222-01"
+    payload["metadata"].update(correlation_id="x" * 129, traceparent=traceparent)
+    restored = await unsigned.deserialize(msgpack.encode(payload))
+    assert restored._traceparent is None and restored.config.get("correlation_id") is None
+
+    signed = TaskSerializer(config=Config(task_signing_key=SecretStr("15" * 32)))
+    payload["metadata"].update(
+        correlation_id="request\n", traceparent=traceparent.replace("1", "0")
+    )
+    restored = await signed.deserialize(signed._seal(msgpack.encode(payload)))
+    assert restored._traceparent is None and restored.config.get("correlation_id") is None
+
+
 @mark.unit
 @mark.asyncio
 async def test_invalid_messages_are_rejected_before_calling_custom_decoder() -> None:

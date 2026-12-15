@@ -46,6 +46,10 @@ class TaskCancellation(StrEnum):
     ALREADY_FINISHED = "already_finished"
 
 
+class TaskSubmissionConflictError(ValueError):
+    """A durable submission key already identifies different work."""
+
+
 @dataclass(frozen=True, slots=True)
 class JobSubmission:
     task_id: UUID
@@ -72,6 +76,7 @@ class JobClaim:
     retry_strategy: "RetryStrategy"
     visibility_timeout: int
     deadline: float
+    ready_wait: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

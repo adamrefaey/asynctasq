@@ -5,6 +5,7 @@ from __future__ import annotations
 from hashlib import sha256
 from typing import TYPE_CHECKING
 
+from ._jobs import JobFailure
 from ._sql import validate_table_name
 
 if TYPE_CHECKING:
@@ -14,9 +15,11 @@ if TYPE_CHECKING:
 READY_AT = "GREATEST(available_at, locked_until)"
 _V1 = "asynctasq durable jobs v1"
 _V2 = "asynctasq durable jobs v2"
-_VERSION = "asynctasq durable jobs v3"
+_V3 = "asynctasq durable jobs v3"
+_VERSION = "asynctasq durable jobs v4"
 _STATES = "'queued', 'running', 'succeeded', 'failed', 'cancelled'"
 _FINISHED = "'succeeded', 'failed', 'cancelled'"
+EVENT_RETENTION = 128
 
 
 class PostgresJobSchemaError(RuntimeError):
@@ -33,9 +36,14 @@ class PostgresJobSchema:
         self.relation = f'"{self.table}"'
         suffix = sha256(self.table.encode()).hexdigest()[:24]
         self.worker_table = f"_asynctasq_workers_{suffix}"
+        self.event_table = f"_asynctasq_events_{suffix}"
+        self.event_function = f"_asynctasq_append_event_{suffix}"
 
     def workers_relation(self, jobs: str) -> str:
         return f'{jobs.rsplit(".", 1)[0]}."{self.worker_table}"'
+
+    def events_relation(self, jobs: str) -> str:
+        return f'{jobs.rsplit(".", 1)[0]}."{self.event_table}"'
 
     async def _qualified_relation(self, conn: Connection | PoolConnectionProxy) -> str:
         schema = await conn.fetchval("SELECT pg_catalog.quote_ident(pg_catalog.current_schema())")
@@ -55,7 +63,7 @@ class PostgresJobSchema:
         )
         if row is None:
             return None
-        if row["relkind"] != b"r" or row["version"] not in (_V1, _V2, _VERSION):
+        if row["relkind"] != b"r" or row["version"] not in (_V1, _V2, _V3, _VERSION):
             raise PostgresJobSchemaError(
                 f"PostgreSQL table {relation} has an incompatible durable job schema"
             )
@@ -166,8 +174,23 @@ class PostgresJobSchema:
         self, conn: Connection | PoolConnectionProxy, relation: str
     ) -> list[tuple[str, str]]:
         version = await self._version(conn, relation)
+        statements: list[tuple[str, str]] = []
         if version == _VERSION:
-            return []
+            return statements
+        if version != _V3:
+            statements.extend(await self._ownership_statements(conn, relation, version))
+        statements.extend(await self._history_statements(conn, relation))
+        statements.append(
+            (
+                f"Record schema version for {relation}",
+                f"COMMENT ON TABLE {relation} IS '{_VERSION}'",
+            )
+        )
+        return statements
+
+    async def _ownership_statements(
+        self, conn: Connection | PoolConnectionProxy, relation: str, version: str | None
+    ) -> list[tuple[str, str]]:
         if version is None:
             statements = [(f"Create durable job table {relation}", self._create_jobs(relation))]
         else:
@@ -220,9 +243,109 @@ class PostgresJobSchema:
                 f"Index live workers in {workers}",
                 f"CREATE INDEX ON {workers} (expires_at, session_id)",
             ),
+        ]
+
+    async def _history_statements(
+        self, conn: Connection | PoolConnectionProxy, relation: str
+    ) -> list[tuple[str, str]]:
+        events = self.events_relation(relation)
+        function = f'{relation.rsplit(".", 1)[0]}."{self.event_function}"'
+        codes = ", ".join(f"'{code.value}'" for code in JobFailure)
+        # A row write holds the job lock through this trigger and its event insert.
+        # Quote the complete body so PostgreSQL schema names can contain any identifier character.
+        body = await conn.fetchval(
+            "SELECT pg_catalog.quote_literal($1::text)",
+            f"""
+            DECLARE
+                event_kind text;
+                next_cursor bigint;
+            BEGIN
+                IF TG_OP = 'INSERT' THEN
+                    event_kind := 'submitted';
+                    next_cursor := 1;
+                ELSIF NEW.status IN ('succeeded', 'failed', 'cancelled') AND NEW.status <> OLD.status THEN
+                    event_kind := NEW.status;
+                ELSIF NEW.status = 'running' AND OLD.status <> 'running' THEN
+                    event_kind := 'started';
+                ELSIF NEW.status = 'queued' AND OLD.claim_token IS NOT NULL THEN
+                    IF NEW.claim_token IS NULL THEN
+                        event_kind := 'retry_scheduled';
+                    ELSE
+                        event_kind := 'lease_lost';
+                    END IF;
+                ELSIF NEW.cancel_requested AND NOT OLD.cancel_requested THEN
+                    event_kind := 'cancel_requested';
+                ELSIF NEW.status = 'running' AND NEW.progress_percent IS NOT NULL
+                    AND NEW.progress_percent IS DISTINCT FROM OLD.progress_percent THEN
+                    event_kind := 'progress';
+                ELSE
+                    RETURN NULL;
+                END IF;
+
+                IF next_cursor IS NULL THEN
+                    SELECT COALESCE((
+                        SELECT cursor FROM {events} WHERE task_id = NEW.task_id
+                        ORDER BY cursor DESC LIMIT 1
+                    ), 0) + 1 INTO next_cursor;
+                END IF;
+                INSERT INTO {events} (task_id, cursor, kind, attempt, percent, failure_code)
+                VALUES (NEW.task_id, next_cursor, event_kind, NEW.current_attempt,
+                    CASE WHEN event_kind = 'progress' THEN NEW.progress_percent END,
+                    CASE WHEN event_kind = 'failed' AND NEW.error_code IN ({codes})
+                        THEN NEW.error_code END);
+                IF next_cursor > {EVENT_RETENTION} THEN
+                    DELETE FROM {events}
+                    WHERE task_id = NEW.task_id AND cursor <= next_cursor - {EVENT_RETENTION};
+                END IF;
+                RETURN NULL;
+            END;
+            """,
+        )
+        return [
             (
-                f"Record schema version for {relation}",
-                f"COMMENT ON TABLE {relation} IS '{_VERSION}'",
+                f"Add progress updates to {relation}",
+                # Existing rows start with NULL progress. Enforce the check on writes without a scan.
+                f"ALTER TABLE {relation} ADD COLUMN progress_percent SMALLINT, "
+                "ADD CHECK (progress_percent BETWEEN 0 AND 100) NOT VALID",
+            ),
+            (
+                f"Create durable job history {events}",
+                f"""
+                CREATE TABLE {events} (
+                    task_id UUID NOT NULL REFERENCES {relation} (task_id) ON DELETE CASCADE,
+                    cursor BIGINT NOT NULL,
+                    kind TEXT NOT NULL CHECK (kind IN ('submitted', 'started', 'retry_scheduled',
+                        'lease_lost', 'cancel_requested', 'progress', 'succeeded', 'failed', 'cancelled')),
+                    attempt INTEGER NOT NULL,
+                    recorded_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                    percent SMALLINT CHECK (percent BETWEEN 0 AND 100),
+                    failure_code TEXT CHECK (failure_code IN ({codes})),
+                    PRIMARY KEY (task_id, cursor)
+                )
+                """,
+            ),
+            (
+                f"Create durable history recorder {function}",
+                f"CREATE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql "
+                f"SET search_path TO pg_catalog, pg_temp AS {body}",
+            ),
+            (
+                f"Record submissions to {relation}",
+                f"CREATE TRIGGER asynctasq_job_submitted AFTER INSERT ON {relation} "
+                f"FOR EACH ROW EXECUTE FUNCTION {function}()",
+            ),
+            (
+                f"Record state and progress changes to {relation}",
+                f"""
+                CREATE TRIGGER asynctasq_job_changed
+                AFTER UPDATE OF status, claim_token, cancel_requested, progress_percent ON {relation}
+                FOR EACH ROW WHEN (
+                    OLD.status <> NEW.status OR OLD.cancel_requested <> NEW.cancel_requested
+                    OR NEW.progress_percent IS DISTINCT FROM OLD.progress_percent
+                    OR (OLD.claim_token IS NOT NULL AND OLD.claim_token IS DISTINCT FROM NEW.claim_token)
+                )
+                EXECUTE FUNCTION {function}()
+                """,
             ),
         ]
 

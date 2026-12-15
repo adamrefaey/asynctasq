@@ -72,6 +72,7 @@ class BaseTask(ABC):
 
     # Delay configuration (separate from TaskConfig for runtime flexibility)
     _delay_seconds: int | None = None
+    _traceparent: str | None = None
 
     @classmethod
     def _get_additional_reserved_names(cls) -> frozenset[str]:

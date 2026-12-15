@@ -412,6 +412,7 @@ class Config(BaseSettings):
         ASYNCTASQ_TASK_MODULES: JSON array of application modules to load before consuming tasks
         ASYNCTASQ_TASK_SIGNING_KEY: 32-byte message authentication key encoded as hex
         ASYNCTASQ_MAX_TASK_PAYLOAD_BYTES: Maximum encoded task size (default: 16 MiB)
+        ASYNCTASQ_TELEMETRY_ENABLED: Emit OpenTelemetry measurements (default: False)
 
     Nested configurations use their own prefixes:
     - ASYNCTASQ_REDIS_*: RedisConfig settings
@@ -442,6 +443,7 @@ class Config(BaseSettings):
     task_modules: tuple[str, ...] = ()
     task_signing_key: SecretStr | None = None
     max_task_payload_bytes: int = Field(default=DEFAULT_MAX_TASK_PAYLOAD_BYTES, gt=0)
+    telemetry_enabled: bool = False
 
     # Driver-specific configurations
     redis: RedisConfig = Field(default_factory=RedisConfig)

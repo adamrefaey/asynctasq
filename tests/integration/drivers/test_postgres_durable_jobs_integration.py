@@ -14,6 +14,7 @@ from pydantic import SecretStr
 import pytest
 import pytest_asyncio
 
+from asynctasq import TaskCancellation, get_task_context, report_progress
 from asynctasq.cli.commands.migrate import MigrationError, run_migrate
 from asynctasq.cli.commands.tasks import run_tasks
 from asynctasq.cli.parser import create_parser
@@ -21,6 +22,7 @@ from asynctasq.config import Config, PostgresConfig
 from asynctasq.core.dispatcher import Dispatcher, cleanup
 from asynctasq.core.driver_factory import DriverFactory
 from asynctasq.core.postgres_results import (
+    JobEventCursorExpiredError,
     PostgresResultClient,
     TaskFailedError,
     TaskNotFoundError,
@@ -29,6 +31,7 @@ from asynctasq.core.postgres_results import (
     TaskStatus,
 )
 from asynctasq.core.worker import Worker
+from asynctasq.drivers._postgres_job_schema import EVENT_RETENTION
 from asynctasq.drivers._postgres_jobs import (
     MAX_RESULT_BYTES,
     JobFailure,
@@ -227,10 +230,13 @@ async def database() -> AsyncIterator[_Database]:
         yield _Database(config, driver, db, table)
     finally:
         await driver.disconnect()
-        await db.execute(f"DROP TABLE IF EXISTS {table}")
         store = postgres_job_store(driver)
         assert store is not None
-        await db.execute(f"DROP TABLE IF EXISTS {store.schema.worker_table}")
+        schema = store.schema
+        await db.execute(
+            f"DROP TABLE IF EXISTS {schema.event_table}, {table}, {schema.worker_table}"
+        )
+        await db.execute(f"DROP FUNCTION IF EXISTS {schema.event_function}()")
         await db.close()
 
 
@@ -269,7 +275,7 @@ async def test_migration_rejects_an_existing_unversioned_table(database: _Databa
     )
 
 
-@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("version", [1, 2, 3])
 async def test_durable_schema_upgrades_existing_results_and_keys(
     durable: _Database, version: int
 ) -> None:
@@ -277,33 +283,38 @@ async def test_durable_schema_upgrades_existing_results_and_keys(
     task_id = await dispatcher.dispatch(_task(), idempotency_key="before-index-upgrade")
     await durable.run_worker()
     await durable.driver.disconnect()
-    await durable.db.execute(
-        f"ALTER TABLE {durable.table} DROP COLUMN cancellable, DROP COLUMN cancel_requested"
-    )
-    await durable.db.execute(f"DROP TABLE {durable.store.schema.worker_table}")
+    await durable.db.execute(f"DROP FUNCTION {durable.store.schema.event_function}() CASCADE")
+    await durable.db.execute(f"DROP TABLE {durable.store.schema.event_table}")
+    await durable.db.execute(f"ALTER TABLE {durable.table} DROP COLUMN progress_percent")
     await durable.db.execute(
         f"COMMENT ON TABLE {durable.table} IS 'asynctasq durable jobs v{version}'"
     )
-    # Reproduce the old indexes while preserving the rows.
-    indexes = await durable.db.fetch(
-        "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1", durable.table
-    )
-    for index in indexes:
-        if "finished_at" in index["indexdef"] or (version == 1 and "GREATEST" in index["indexdef"]):
-            await durable.db.execute(f'DROP INDEX "{index["indexname"]}"')
-    if version == 1:
+    if version < 3:
+        await durable.db.execute(
+            f"ALTER TABLE {durable.table} DROP COLUMN cancellable, DROP COLUMN cancel_requested"
+        )
+        await durable.db.execute(f"DROP TABLE {durable.store.schema.worker_table}")
+        # Reproduce the old indexes while preserving the rows.
+        indexes = await durable.db.fetch(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1", durable.table
+        )
+        for index in indexes:
+            definition = index["indexdef"]
+            if "finished_at" in definition or (version == 1 and "GREATEST" in definition):
+                await durable.db.execute(f'DROP INDEX "{index["indexname"]}"')
+        if version == 1:
+            await durable.db.execute(
+                f"""
+                CREATE INDEX ON {durable.table} (queue_name, available_at, created_at, task_id)
+                WHERE status IN ('queued', 'running')
+                """
+            )
         await durable.db.execute(
             f"""
-            CREATE INDEX ON {durable.table} (queue_name, available_at, created_at, task_id)
-            WHERE status IN ('queued', 'running')
+            CREATE INDEX ON {durable.table} (finished_at, task_id)
+            WHERE status IN ('succeeded', 'failed')
             """
         )
-    await durable.db.execute(
-        f"""
-        CREATE INDEX ON {durable.table} (finished_at, task_id)
-        WHERE status IN ('succeeded', 'failed')
-        """
-    )
     await durable.db.execute(
         f"""
         CREATE INDEX "custom_{durable.table[:40]}" ON {durable.table} (finished_at, task_id)
@@ -318,6 +329,10 @@ async def test_durable_schema_upgrades_existing_results_and_keys(
     assert await dispatcher.dispatch(_task(), idempotency_key="before-index-upgrade") == task_id
     async with PostgresResultClient(durable.config) as reader:
         assert await reader.handle(task_id).result(timeout=2) == 1
+        history = await reader.read_events(task_id)
+        assert history.complete and not history.events
+    with pytest.raises(asyncpg.CheckViolationError):
+        await durable.db.execute(f"UPDATE {durable.table} SET progress_percent = 101")
     definitions = await durable.db.fetch(
         "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = $1", durable.table
     )
@@ -354,11 +369,7 @@ async def test_durable_migration_and_reads_use_the_current_schema(durable: _Data
         assert (await durable.job(task_id))["status"] == "queued"
     finally:
         await scoped.disconnect()
-        await durable.db.execute(f"DROP TABLE IF EXISTS {schema}.{durable.table}")
-        await durable.db.execute(
-            f"DROP TABLE IF EXISTS {schema}.{durable.store.schema.worker_table}"
-        )
-        await durable.db.execute(f"DROP SCHEMA {schema}")
+        await durable.db.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 async def test_concurrent_clients_verify_the_schema_once_per_pool(
@@ -860,3 +871,289 @@ async def test_signed_task_dispatch_and_job_identity(
         )
     finally:
         await cleanup()
+
+
+async def test_history_is_atomic_and_orders_concurrent_progress(durable: _Database) -> None:
+    store = durable.store
+    async with PostgresResultClient(durable.config) as client:
+        handle = await client.submit(_task(), idempotency_key="history")
+        assert (await client.submit(_task(), idempotency_key="history")).id == handle.id
+        first = await handle.read_events(limit=1)
+        assert [event.kind for event in first.events] == ["submitted"]
+        claim = await store.claim("default")
+        assert isinstance(claim, PostgresJobClaim)
+        assert await store.start(claim, cancellable=True) == 1
+
+        transaction = durable.db.transaction()
+        await transaction.start()
+        try:
+            await durable.db.execute(
+                f"UPDATE {durable.table} SET progress_percent = 80 WHERE task_id = $1",
+                UUID(handle.id),
+            )
+            assert [event.kind for event in (await handle.read_events(after=1)).events] == [
+                "started"
+            ]
+        finally:
+            await transaction.rollback()
+
+        progress = await asyncio.gather(
+            *(store.report_progress(claim, value) for value in range(16))
+        )
+        assert all(progress)
+        assert await handle.cancel() is TaskCancellation.REQUESTED
+        assert not await store.report_progress(claim, 81)
+        assert await store.finish(claim) == "cancelled"
+        page = await handle.read_events(after=1)
+
+    assert page.complete and page.status == TaskStatus.CANCELLED
+    assert [event.cursor for event in page.events] == list(range(2, 21))
+    assert [event.kind for event in page.events] == [
+        "started",
+        *(["progress"] * 16),
+        "cancel_requested",
+        "cancelled",
+    ]
+    assert {event.percent for event in page.events if event.kind == "progress"} == set(range(16))
+
+
+async def test_history_distinguishes_retry_recovery_and_redacted_failure(
+    durable: _Database,
+) -> None:
+    store = durable.store
+    async with PostgresResultClient(durable.config) as client:
+        handle = await client.submit(_task())
+        first = await store.claim("default")
+        assert isinstance(first, PostgresJobClaim)
+        assert await store.start(first) == 1
+        assert await store.report_progress(first, 50)
+        row_version = f"SELECT ctid::text FROM {durable.table} WHERE task_id = $1"
+        before = await durable.db.fetchval(row_version, first.task_id)
+        assert await store.report_progress(first, 50)
+        assert await durable.db.fetchval(row_version, first.task_id) == before
+        assert await store.reschedule(first, 0) == "queued"
+        second = await store.claim("default")
+        assert isinstance(second, PostgresJobClaim)
+        assert await store.start(second) == 2
+        await durable.db.execute(
+            f"UPDATE {durable.table} SET locked_until = clock_timestamp() - interval '1 second' "
+            "WHERE task_id = $1",
+            UUID(handle.id),
+        )
+        assert not await store.report_progress(second, 80)
+        third = await store.claim("default")
+        assert isinstance(third, PostgresJobClaim)
+        assert await store.start(third) == 3
+        assert await store.report_progress(third, 50)
+        assert await store.finish(third, failure=JobFailure.EXECUTION_ERROR) == "failed"
+        page = await client.read_events(handle.id)
+
+    assert page.complete and page.status == TaskStatus.FAILED
+    assert [(event.kind, event.attempt) for event in page.events] == [
+        ("submitted", 0),
+        ("started", 1),
+        ("progress", 1),
+        ("retry_scheduled", 1),
+        ("started", 2),
+        ("lease_lost", 2),
+        ("started", 3),
+        ("progress", 3),
+        ("failed", 3),
+    ]
+    assert page.events[-1].failure_code == "execution_error"
+
+
+async def test_event_retention_and_resume_are_bounded(durable: _Database) -> None:
+    store = durable.store
+    async with PostgresResultClient(durable.config) as client:
+        handle = await client.submit(_task())
+        claim = await store.claim("default")
+        assert isinstance(claim, PostgresJobClaim)
+        assert await store.start(claim) == 1
+        for progress in range(EVENT_RETENTION + 8):
+            assert await store.report_progress(claim, progress % 101)
+        assert await store.finish(claim, result=MsgspecSerializer().serialize({"result": 1}))
+        with pytest.raises(JobEventCursorExpiredError) as error:
+            await handle.read_events(after=1)
+        first = await handle.read_events(limit=40)
+        assert first.oldest_cursor == error.value.oldest_cursor == first.events[0].cursor
+        assert first.oldest_cursor is not None
+        assert await handle.read_events(after=first.oldest_cursor - 1, limit=40) == first
+        second = await handle.read_events(after=first.next_cursor)
+        assert len(first.events) + len(second.events) == EVENT_RETENTION
+        assert first.has_more and second.complete
+        with pytest.raises(ValueError, match="ahead"):
+            await handle.read_events(after=second.next_cursor + 1)
+
+        await durable.db.execute(
+            f"UPDATE {durable.table} SET finished_at = clock_timestamp() - interval '1 hour' "
+            "WHERE task_id = $1",
+            UUID(handle.id),
+        )
+        assert await store.prune(60, 1) == 1
+        with pytest.raises(TaskNotFoundError):
+            await handle.read_events()
+        event_table = store.schema.event_table
+        assert await durable.db.fetchval(f"SELECT count(*) FROM {event_table}") == 0
+
+
+@task(max_attempts=3)
+async def _metered_report(value: str) -> str:
+    context = get_task_context()
+    assert context is not None
+    assert await report_progress(25)
+    if context.attempt == 1:
+        raise ValueError(value)
+    if context.attempt == 2:
+        await asyncio.sleep(60)
+    assert await report_progress(100)
+    assert context.correlation_id is not None
+    return context.correlation_id
+
+
+@task
+def _thread_context() -> str | None:
+    context = get_task_context()
+    return context.correlation_id if context is not None else None
+
+
+@task(process=True)
+def _process_context() -> bool:
+    return get_task_context() is None
+
+
+async def test_attempt_context_reaches_threads_and_is_scoped_to_execution(
+    durable: _Database,
+) -> None:
+    thread = _thread_context()
+    thread.config["correlation_id"] = "request-thread"
+    process = _process_context()
+    process.config["correlation_id"] = "request-process"
+    async with PostgresResultClient(durable.config) as client:
+        thread_handle = await client.submit(thread)
+        process_handle = await client.submit(process)
+        driver = DriverFactory.create("postgres", durable.config)
+        worker = Worker(driver, concurrency=1, max_tasks=2, config=durable.config)
+        await asyncio.wait_for(worker.start(handle_signals=False), 15)
+        assert await thread_handle.result(timeout=2) == "request-thread"
+        assert await process_handle.result(timeout=2) is True
+    assert get_task_context() is None
+    with pytest.raises(RuntimeError, match="native async PostgreSQL"):
+        await report_progress(50)
+
+
+async def test_telemetry_links_signed_attempts_with_bounded_attributes(
+    durable: _Database, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from opentelemetry import metrics, trace
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import (
+        HistogramDataPoint,
+        InMemoryMetricReader,
+        NumberDataPoint,
+    )
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    spans = InMemorySpanExporter()
+    traces = TracerProvider()
+    traces.add_span_processor(SimpleSpanProcessor(spans))
+    reader = InMemoryMetricReader()
+    meters = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(trace, "get_tracer", traces.get_tracer)
+    monkeypatch.setattr(metrics, "get_meter", meters.get_meter)
+    config = durable.config.model_copy(
+        update={"task_signing_key": SecretStr("11" * 32), "telemetry_enabled": True}
+    )
+    worker = Worker(
+        DriverFactory.create("postgres", config),
+        concurrency=1,
+        max_tasks=1,
+        heartbeat_interval=0.05,
+        config=config,
+    )
+    store = postgres_job_store(worker.queue_driver)
+    assert store is not None
+    real_lease = store.lease
+    lost = False
+
+    async def lose_first_lease(claim: PostgresJobClaim, *, renew: bool = False):
+        nonlocal lost
+        if not lost:
+            row = await store.inspect(claim.task_id)
+            if row is not None and row["current_attempt"] == 2 and row["status"] == "running":
+                lost = True
+                return None
+        return await real_lease(claim, renew=renew)
+
+    monkeypatch.setattr(store, "lease", lose_first_lease)
+    task = _metered_report("private task argument").retry_after(0).visibility_timeout(1)
+    task.config["correlation_id"] = "private-correlation-id"
+    try:
+        async with PostgresResultClient(config) as client:
+            handle = await client.submit(task)
+            await asyncio.wait_for(worker.start(handle_signals=False), 10)
+            assert await handle.result(timeout=2) == "private-correlation-id"
+            replay = await handle.read_events()
+            assert replay.complete and replay.events[-1].attempt == 3
+
+        recorded = spans.get_finished_spans()
+        [producer] = [span for span in recorded if span.name == "send"]
+        attempts = [span for span in recorded if span.name == "process"]
+        assert len(attempts) == 3
+        producer_context = producer.get_span_context()
+        assert producer_context is not None
+        assert all(
+            len(span.links) == 1
+            and span.links[0].context.trace_id == producer_context.trace_id
+            and span.links[0].context.span_id == producer_context.span_id
+            for span in attempts
+        )
+        assert attempts[0].attributes is not None
+        assert attempts[0].attributes["error.type"] == "execution_error"
+        assert all(not span.events for span in recorded)
+
+        data = reader.get_metrics_data()
+        assert data is not None
+        points = {
+            metric.name: metric.data.data_points
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+        }
+        duration = 0
+        for span in attempts:
+            assert span.start_time is not None and span.end_time is not None
+            duration += span.end_time - span.start_time
+        histogram = [
+            point
+            for point in points["messaging.process.duration"]
+            if isinstance(point, HistogramDataPoint)
+        ]
+        assert sum(point.count for point in histogram) == len(attempts)
+        assert sum(point.sum for point in histogram) == pytest.approx(duration / 1_000_000_000)
+        assert "asynctasq.queue.wait.duration" in points
+        assert "asynctasq.queue.oldest_ready.age" in points
+        retries = points["asynctasq.job.retries"][0]
+        losses = points["asynctasq.job.lease_losses"][0]
+        assert isinstance(retries, NumberDataPoint) and retries.value == 1
+        assert isinstance(losses, NumberDataPoint) and losses.value == 1
+        attribute_sets = [span.attributes for span in recorded] + [
+            point.attributes for group in points.values() for point in group
+        ]
+        assert all(
+            attributes is not None
+            and set(attributes)
+            <= {
+                "messaging.system.name",
+                "messaging.operation.name",
+                "messaging.operation.type",
+                "error.type",
+            }
+            and all("private" not in str(value) for value in attributes.values())
+            for attributes in attribute_sets
+        )
+    finally:
+        traces.shutdown()
+        meters.shutdown()
